@@ -62,6 +62,7 @@ COGS = [
     'cogs.wrapped',
     'cogs.model_watch',
     'cogs.voice',
+    'cogs.actions',
 ]
 
 

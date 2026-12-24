@@ -1,4 +1,4 @@
-# The bot gets both from outside the image (see docker-compose.yml): keys and
-# databases must not end up in its layers.
+# Runtime data (databases, vectors, stored action GIFs) and keys come from outside the
+# image (docker-compose.yml mounts ./data and reads .env): keep them out of its layers.
 .env
 data/
