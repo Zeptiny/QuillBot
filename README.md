@@ -251,6 +251,7 @@ A recap of the server over a period (`semana` = 7 days, default; `mes`; `ano`; o
 | `aliases` | server | extra names the bot answers to, comma-separated |
 | `wrapped`, `wrapped_channel` | server | automatic Wrapped: `off`/`weekly`/`monthly` and where |
 | `model_alerts_channel`, `model_alerts` | server | where new AI models are announced, and which: `major`/`major_media`/`all`/`off` |
+| `model_alerts_unconfirmed` | server | also announce, marked as unconfirmed, models only resellers list (default off) |
 | `voice` | server | allow `/voz entrar` (default off: a call's audio goes to the voice model) |
 
 Stored in `SETTINGS_DB_PATH`.

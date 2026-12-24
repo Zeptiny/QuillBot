@@ -170,6 +170,56 @@ def test_broken_rows_from_an_api_can_be_stored(store):
     check('cleaned', store.pending(T0 + MIN)[0]['name'] == 'half an emoji', store.pending(T0 + MIN))
 
 
+# --- Models only resellers list -------------------------------------------------
+
+HOUR = datetime.timedelta(hours=1)
+
+
+def resold(model_id, lab='openai', **over):
+    return Entry(model_id, lab, guessed=True, **over)
+
+
+def resellers_scan(store, new, now=T0 + MIN, **others):
+    """A first scan, then one where Poe lists *new* as well."""
+    store.record({'openrouter': OLD, 'poe': [resold('gpt-6.3')], 'venice': [resold('gpt-6.3'), resold('gpt-5-old')]}, T0)
+    store.record({'openrouter': OLD, 'poe': [resold('gpt-6.3'), *new], **others}, now)
+
+
+def test_a_reseller_only_model_is_unconfirmed_after_an_hour(store):
+    resellers_scan(store, [resold('gpt-9')])
+    check('held back at first', store.pending(T0 + MIN) == [])
+    models = store.pending(T0 + MIN + HOUR)
+    check('then pending', [(m['key'], m['lab'], m['confirmed']) for m in models] == [('/gpt9', 'openai', False)], models)
+    check('and given up on after a day, like the others', store.pending(T0 + 2 * DAY) == [])
+
+
+def test_what_is_not_worth_an_unconfirmed_alert(store):
+    resellers_scan(store, [
+        resold('openai/gpt-6.3-fast'), resold('gpt-6.3:batch'),  # OpenRouter lists gpt-6.3
+        resold('gpt-5-old'),  # another reseller already had it
+        resold('someone/Qwen9-9B-Uncensored-TEE', 'qwen'), resold('gpt-7-unrestricted'),
+    ])
+    check('nothing', store.pending(T0 + 2 * HOUR) == [], pending_ids(store, T0 + 2 * HOUR))
+    store.record({'novita': [resold('gpt-10')]}, T0 + MIN)
+    check("nor what a reseller's first read finds", store.pending(T0 + 2 * HOUR) == [])
+    store.record({'poe': [resold('gpt-6.3'), resold('gpt-9'), resold('gpt-9-fast')]}, T0 + MIN)
+    check('a new model and its speed tier are one', pending_ids(store, T0 + 2 * HOUR) == ['/gpt9'], pending_ids(store, T0 + 2 * HOUR))
+
+
+def test_a_model_confirmed_within_the_hour_is_only_a_normal_alert(store):
+    resellers_scan(store, [resold('gpt-9')])
+    store.record({'openrouter': [*OLD, entry('openai/gpt-9', 'openai')]}, T0 + 2 * MIN)
+    check('one alert', pending_ids(store, T0 + 2 * HOUR) == ['openai/gpt9'], pending_ids(store, T0 + 2 * HOUR))
+    models = store.pending(T0 + 2 * HOUR)
+    check('with the reseller on it', [x['source'] for x in models[0]['listings']] == ['openrouter', 'poe'], models)
+
+
+def test_a_cloud_listing_another_labs_model_first_is_unconfirmed(store):
+    store.record({'openrouter': OLD, 'vertex': OLD}, T0)
+    store.record({'openrouter': OLD, 'vertex': [*OLD, entry('anthropic/claude-9')]}, T0 + MIN)
+    check('unconfirmed', pending_ids(store, T0 + 2 * HOUR) == ['/claude9'], pending_ids(store, T0 + 2 * HOUR))
+
+
 # --- Filters and messages -----------------------------------------------------
 
 @pytest.mark.parametrize('mode, expected', [
@@ -187,7 +237,7 @@ def test_filters(mode, expected):
 def model(key='anthropic/claudeopus56', **over):
     return {
         'key': key, 'lab': 'anthropic', 'kind': 'text', 'name': 'Claude Opus 5.6', 'description': 'For work.', 'context': 1_000_000,
-        'price_in': 4.0, 'price_out': 20.0, 'released': '2026-12-21', 'first_seen': T0.isoformat(), 'listings': [
+        'price_in': 4.0, 'price_out': 20.0, 'released': '2026-12-21', 'first_seen': T0.isoformat(), 'confirmed': True, 'listings': [
             {'source': 'openrouter', 'model_id': 'anthropic/claude-opus-5.6', 'url': 'https://openrouter.ai/anthropic/claude-opus-5.6'},
             {'source': 'anthropic', 'model_id': 'claude-opus-5-6', 'url': ''},
             {'source': 'poe', 'model_id': 'claude-opus-5.6', 'url': ''},
@@ -208,6 +258,17 @@ def test_alert_text():
     ], embed.description)
     bare = mw.build_embed([model(name='', description='', context=None, price_in=None, price_out=None, released=None)])
     check('a bare ID is enough', bare.title.endswith('claude-opus-5.6') and 'Lançado' not in bare.description, bare.description)
+
+
+def test_unconfirmed_alert_text():
+    maybe = model('/gpt9', lab='openai', name='', description='', context=None, price_in=None, price_out=None, released=None,
+                  confirmed=False, listings=[{'source': 'poe', 'model_id': 'gpt-9', 'url': ''}, {'source': 'venice', 'model_id': 'gpt-9', 'url': ''}])
+    embed = mw.build_embed([maybe])
+    check('says so', embed.title == '❔ Não confirmado OpenAI: gpt-9' and 'Nenhum catálogo' in embed.footer.text, embed.title)
+    check('body', embed.description == '`gpt-9`\nTexto\nVisto em: Poe, Venice', embed.description)
+    check('once confirmed', '✅ Confirmado depois' in mw.build_embed([{**maybe, 'confirmed': True}]).description)
+    batches = mw.by_message([maybe, model(lab='openai')])
+    check('never in the same message as confirmed ones', [len(b) for b in batches] == [1, 1], batches)
 
 
 def test_text_from_an_api_cannot_break_the_message():
@@ -434,6 +495,23 @@ async def test_edits_are_retried_until_done_or_impossible(tmp_path, store):
     check('old alerts are not edited', store.outdated_posts(T0 + 30 * DAY) == [])
 
 
+async def test_unconfirmed_alerts_are_opt_in_and_marked_when_confirmed(tmp_path, store):
+    quiet, curious = Channel(55), Channel(56)
+    cog = make_cog(tmp_path, store, [guild(1, quiet), guild(2, curious)])
+    subscribe(cog, 1, 55)
+    subscribe(cog, 2, 56)
+    cog.settings.write(2, 0, 'model_alerts_unconfirmed', 'true')
+    resellers_scan(store, [resold('gpt-9'), resold('gpt-image-9', kind='image')])
+    await cog.post_pending(T0 + 2 * HOUR)
+    check('only who asked, and by their filter', quiet.sent == [] and [e.title for e in curious.sent] == ['❔ Não confirmado OpenAI: gpt-9'],
+          [e.title for e in curious.sent])
+    store.record({'openrouter': [*OLD, entry('openai/gpt-9', 'openai', name='GPT-9')]}, T0 + 3 * HOUR)
+    await cog.post_pending(T0 + 3 * HOUR)
+    await cog.update_posts(T0 + 3 * HOUR)
+    check('everyone gets the normal alert', [c.sent[-1].title for c in (quiet, curious)] == ['🆕 OpenAI: GPT-9'] * 2)
+    check('and the first message is marked', [m for m, _ in curious.edited] == [1001] and '✅' in curious.edited[0][1].description, curious.edited)
+
+
 # --- /modelos -----------------------------------------------------------------
 
 async def test_status_command(tmp_path, store, monkeypatch):
@@ -446,6 +524,9 @@ async def test_status_command(tmp_path, store, monkeypatch):
     check('missing permission', 'Inserir Links' in await cog._destination(server))
     subscribe(cog, 1, 55)
     check('ready', await cog._destination(server) == 'Avisos em <#55>, filtro `major`.', await cog._destination(server))
+    cog.settings.write(1, 0, 'model_alerts_unconfirmed', 'true')
+    check('says it includes unconfirmed ones', 'modelos não confirmados' in await cog._destination(server))
+    cog.settings.write(1, 0, 'model_alerts_unconfirmed', None)
 
     cog.sources = [
         mw.Source('openrouter', 'OpenRouter', None, None), mw.Source('poe', 'Poe', None), mw.Source('vercel', 'Vercel', None, None),
@@ -467,4 +548,7 @@ async def test_status_command(tmp_path, store, monkeypatch):
     embed = sent[1][1]['embed']
     for line in ('🟢 OpenRouter: 3 modelos', '🔴 Poe: HTTP 500', '⏳ Vercel', '🔑 OpenAI API: falta `MODEL_WATCH_OPENAI_KEY`'):
         check(line, line in embed.description, embed.description)
+    store.record({'poe': [resold('x')]}, T0 + MIN)
+    store.record({'poe': [resold('x'), resold('gpt-9')]}, T0 + 2 * MIN)
+    check('unconfirmed ones only for who asked', len(store.status(5)[1]) == 1 and len(store.status(5, True)[1]) == 2)
     check('latest finds, not the first scan', embed.fields[0].value == '• Claude Opus 5.6 (Anthropic), 21/12 09:10', embed.fields[0].value)

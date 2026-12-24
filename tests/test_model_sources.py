@@ -65,9 +65,18 @@ def keys(monkeypatch):
     ['meta/muse-wonder', 'meta/muse-wonder-1.0'],
     ['meta/muse-video-2', 'meta/muse-video-2.0'],
     ['amazon/nova-2-lite-v1', 'amazon/nova-2-lite'],
+    ['google/gemini-nano-banana-3', 'nano-banana-3'],
 ])
 def test_same_model_same_key(ids):
     check('one key', len({canonical(i) for i in ids}) == 1, [(i, canonical(i)) for i in ids])
+
+
+def test_variations_of_known_models():
+    known = {'gpt63', 'deepseekv41flash1214'}
+    for i in ('openai/gpt-6.3-fast', 'deepseek/deepseek-v4.1-flash-1214-ultrafast', 'x/GLM-5.3-UNCENSORED-TEE', 'gemma-4-heretic'):
+        check(i, ms.is_variation(i, known))
+    for i in ('gpt-6.4-fast', 'gpt-6.4', 'gpt-6.3-mini'):
+        check(i, not ms.is_variation(i, known))
 
 
 def test_different_models_keep_different_keys():
@@ -309,5 +318,6 @@ async def test_vertex(monkeypatch):
 
 async def test_resellers_never_announce():
     for key in ('requesty', 'kilo', 'poe', 'novita', 'venice', 'chutes', 'nvidia', 'deepinfra'):
-        entries, _ = await fetch(key, lambda *a: {'data': [{'id': 'openai/gpt-9'}, {'object': 'no id'}]})
+        entries, _ = await fetch(key, lambda *a: {'data': [{'id': 'some-host/gpt-9'}, {'object': 'no id'}]})
         check(key, len(entries) == 1 and not SOURCES[key].announces(entries[0]), entries)
+        check('the lab is guessed from the name', entries[0].lab == 'openai' and entries[0].guessed, entries)

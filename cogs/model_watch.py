@@ -10,6 +10,9 @@ involved: a model is new when an API starts listing it.
   caught in such a read is still announced once another source lists it.
 - A model listed by several sources is one alert. Sources that list it later
   are added by editing that message, for a few days.
+- A model that only resellers list is unconfirmed: servers that turn on
+  ``model_alerts_unconfirmed`` are told, once it stays that way for an hour.
+  If a catalog or its lab lists it later, it gets a normal alert.
 - Nothing is read until a server sets ``model_alerts_channel`` with
   ``/config servidor``; ``model_alerts`` says which models it wants.
 - What is left to post or edit is in the database, so a restart, an outage or
@@ -41,7 +44,17 @@ from config import (
     MODEL_WATCH_INTERVAL_MINUTES,
     MODEL_WATCH_SOURCES,
 )
-from core.model_sources import KINDS, MAJOR_LABS, SOURCES, Entry, Source, SourceError, canonical, lab_label
+from core.model_sources import (
+    KINDS,
+    MAJOR_LABS,
+    SOURCES,
+    Entry,
+    Source,
+    SourceError,
+    canonical,
+    is_variation,
+    lab_label,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +71,8 @@ _FLOOD_MODELS, _FLOOD_SHARE = 20, 0.25
 # A row dated before this is an old model the source only now listed, not a launch.
 _MAX_AGE = datetime.timedelta(days=45)
 _JUST_OUT = datetime.timedelta(days=3)  # how recent a launch a silent read recorded can still be announced
+# Resellers often list a launch minutes before the catalogs: time for those to confirm it.
+_UNCONFIRMED_WAIT = datetime.timedelta(hours=1)
 _PENDING_FOR = datetime.timedelta(hours=24)  # how long an alert that can't be posted is retried
 _EDIT_FOR = datetime.timedelta(days=7)  # how long new sources are added to a posted alert
 
@@ -93,6 +108,16 @@ def wants(mode: str, model: dict) -> bool:
     if mode == 'all':
         return True
     return model['lab'] in MAJOR_LABS and model['kind'] in _MAJOR_KINDS.get(mode, ())
+
+
+def _name(key: str) -> str:
+    """A model's key without its lab: ``/canonical name``, itself the key of an unconfirmed model."""
+    return key[key.index('/'):]
+
+
+def is_unconfirmed(model: dict) -> bool:
+    """Whether *model* was found only in sources that can't announce it."""
+    return model['key'].startswith('/')
 
 
 def _is_old(entry: Entry, now: datetime.datetime) -> bool:
@@ -140,7 +165,8 @@ class ModelStore:
                     models INTEGER NOT NULL DEFAULT 0
                 );
                 -- key: "lab/canonical name", or "/canonical name" in a source that can't
-                -- announce the model and so only says where it is available
+                -- announce the model and so only says where it is available. In `models`
+                -- and `posts`, "/canonical name" is a model only such sources list.
                 CREATE TABLE IF NOT EXISTS listings (
                     source TEXT NOT NULL,
                     key TEXT NOT NULL,
@@ -188,6 +214,7 @@ class ModelStore:
         more sources list now become ``outdated``.
         """
         found: dict[str, list[tuple[Entry, bool]]] = {}  # new model → (entry, whether it can alert)
+        unconfirmed: dict[str, list[tuple[Entry, bool]]] = {}  # the same, from sources that can't announce it
         touched: set[str] = set()
         con = self._connect()
         try:
@@ -195,6 +222,7 @@ class ModelStore:
                 r['key']: dict(r) for r in
                 con.execute('SELECT key, kind, guessed, released, first_seen, status FROM models')
             }
+            seen = {_name(r['key']) for r in con.execute('SELECT DISTINCT key FROM listings')}
             for source in (s for s in SOURCES.values() if s.key in results):
                 result = results[source.key]
                 if isinstance(result, str):
@@ -224,6 +252,8 @@ class ModelStore:
                 for key in new:
                     entry = listed[key]
                     if not source.announces(entry):
+                        if key not in seen and not silent and not _is_old(entry, now):
+                            unconfirmed.setdefault(key, []).append((entry, True))
                         continue
                     can_alert = not silent and not _is_old(entry, now)
                     if key in models:
@@ -232,10 +262,17 @@ class ModelStore:
                         found.setdefault(key, []).append((entry, can_alert))
             for key, entries in found.items():
                 self._add(con, key, entries, now)
+                # Confirmed before anyone was told it wasn't.
+                con.execute("UPDATE models SET status='known' WHERE key=? AND status='pending'", (_name(key),))
+            announced = {_name(key) for key in found}
+            names = {name[1:] for name in seen | announced | unconfirmed.keys()}
+            for key, entries in unconfirmed.items():
+                if key not in announced and not is_variation(entries[0][0].model_id, names):
+                    self._add(con, key, entries, now)
             # Compared without the lab, which some listings don't have; an edit that changes nothing does no harm.
             con.executemany(
                 "UPDATE posts SET outdated=1 WHERE posted_at >= ? AND substr(key, instr(key, '/')) = ?",
-                [(_iso(now - _EDIT_FOR), key[key.index('/'):]) for key in touched],
+                [(_iso(now - _EDIT_FOR), _name(key)) for key in touched],
             )
             con.commit()
         finally:
@@ -316,11 +353,14 @@ class ModelStore:
         for model in models:
             rows = con.execute(
                 'SELECT source, model_id, url FROM listings WHERE key IN (?, ?)',
-                (model['key'], model['key'][model['key'].index('/'):]),
+                (model['key'], _name(model['key'])),
             )
             model['listings'] = sorted(
                 (dict(r) for r in rows if r['source'] in SOURCES), key=lambda r: order.index(r['source']),
             )
+            model['confirmed'] = not is_unconfirmed(model) or con.execute(
+                "SELECT 1 FROM models WHERE key != ?1 AND substr(key, instr(key, '/')) = ?1", (model['key'],),
+            ).fetchone() is not None
         return models
 
     def pending(self, now: datetime.datetime) -> list[dict]:
@@ -332,7 +372,10 @@ class ModelStore:
                 (_iso(now - _PENDING_FOR),),
             )
             con.commit()
-            return self._load(con, "WHERE status='pending' ORDER BY lab, key", ())
+            return self._load(
+                con, "WHERE status='pending' AND (key NOT LIKE '/%' OR first_seen <= ?) ORDER BY lab, key",
+                (_iso(now - _UNCONFIRMED_WAIT),),
+            )
         finally:
             con.close()
 
@@ -391,15 +434,15 @@ class ModelStore:
 
     # --- Status ---
 
-    def status(self, latest: int) -> tuple[dict[str, dict], list[dict]]:
+    def status(self, latest: int, unconfirmed: bool = False) -> tuple[dict[str, dict], list[dict]]:
         """Each source's last read and the *latest* models found after the first scan."""
         con = self._connect()
         try:
             sources = {r['source']: dict(r) for r in con.execute('SELECT * FROM sources')}
-            rows = con.execute(
-                "SELECT * FROM models WHERE status != 'known' ORDER BY first_seen DESC, key LIMIT ?", (latest,),
+            hidden = '' if unconfirmed else "AND key NOT LIKE '/%'"
+            return sources, self._load(
+                con, f"WHERE status != 'known' {hidden} ORDER BY first_seen DESC, key LIMIT ?", (latest,),
             )
-            return sources, [dict(r) for r in rows]
         finally:
             con.close()
 
@@ -440,7 +483,7 @@ def describe(model: dict, limit: int) -> str:
         key=lambda r: model['lab'] not in (SOURCES[r['source']].labs or ()),
     )
     resellers = [SOURCES[r['source']].label for r in model['listings'] if SOURCES[r['source']].labs == frozenset()]
-    ids = list(dict.fromkeys(r['model_id'].replace('`', '') for r in main))[:3]
+    ids = list(dict.fromkeys(r['model_id'].replace('`', '') for r in main or model['listings']))[:3]
 
     facts = [KINDS.get(model['kind'], KINDS['other'])]
     if model['context']:
@@ -452,9 +495,14 @@ def describe(model: dict, limit: int) -> str:
     lines = [' · '.join(f'`{i}`' for i in ids), ' · '.join(facts)]
     if model['released']:
         lines.append(f'Lançado em {datetime.date.fromisoformat(model["released"]):%d/%m/%Y}')
-    lines.append('Disponível em: ' + ', '.join(_source_link(r) for r in main))
-    if resellers:
-        lines.append('Também em: ' + ', '.join(resellers))
+    if is_unconfirmed(model):
+        lines.append('Visto em: ' + ', '.join([*(_source_link(r) for r in main), *resellers]))
+        if model['confirmed']:
+            lines.append('✅ Confirmado depois: já está em um catálogo ou na API do laboratório.')
+    else:
+        lines.append('Disponível em: ' + ', '.join(_source_link(r) for r in main))
+        if resellers:
+            lines.append('Também em: ' + ', '.join(resellers))
     if model['description']:
         lines.append('> ' + discord.utils.escape_markdown(model['description']))
 
@@ -466,30 +514,35 @@ def describe(model: dict, limit: int) -> str:
 
 
 def build_embed(models: list[dict]) -> discord.Embed:
-    """One lab's new models as one embed."""
-    lab = lab_label(models[0]['lab'])
+    """One lab's new models, all confirmed or all not (see :func:`by_message`), as one embed."""
+    lab, unconfirmed = lab_label(models[0]['lab']), is_unconfirmed(models[0])
+    prefix = '❔ Não confirmado' if unconfirmed else '🆕'
     embed = discord.Embed(
-        color=discord.Color.blurple(), timestamp=datetime.datetime.fromisoformat(models[0]['first_seen']),
+        color=discord.Color.greyple() if unconfirmed else discord.Color.blurple(),
+        timestamp=datetime.datetime.fromisoformat(models[0]['first_seen']),
     )
-    embed.set_footer(text='Encontrado nas APIs de modelos')
+    embed.set_footer(text=(
+        'Nenhum catálogo ou laboratório lista: pode ser outro nome, uma versão da comunidade ou um modelo antigo'
+        if unconfirmed else 'Encontrado nas APIs de modelos'
+    ))
     if len(models) == 1:
-        embed.title = f'🆕 {lab}: {display_name(models[0])}'
+        embed.title = f'{prefix} {lab}: {display_name(models[0])}'
         embed.description = describe(models[0], 2000)
         return embed
-    embed.title = f'🆕 {lab}: {len(models)} modelos novos'
+    embed.title = f'{prefix} {lab}: {len(models)} modelos novos'
     for model in models:
         embed.add_field(name=display_name(model), value=describe(model, _FIELD_VALUE), inline=False)
     return embed
 
 
 def by_message(models: list[dict]) -> list[list[dict]]:
-    """Split *models* into messages: one lab each, at most ``_MODELS_PER_MESSAGE``."""
-    labs: dict[str, list[dict]] = {}
+    """Split *models* into messages: one lab each, unconfirmed ones apart, at most ``_MODELS_PER_MESSAGE``."""
+    groups: dict[tuple[str, bool], list[dict]] = {}
     for model in models:
-        labs.setdefault(model['lab'], []).append(model)
+        groups.setdefault((model['lab'], is_unconfirmed(model)), []).append(model)
     return [
         group[i:i + _MODELS_PER_MESSAGE]
-        for group in labs.values() for i in range(0, len(group), _MODELS_PER_MESSAGE)
+        for group in groups.values() for i in range(0, len(group), _MODELS_PER_MESSAGE)
     ]
 
 
@@ -602,7 +655,11 @@ class ModelWatch(commands.Cog):
             if guild is None:  # the bot left it
                 continue
             posted = await asyncio.to_thread(self.store.posted_keys, guild_id)
-            wanted = [m for m in pending if m['key'] not in posted and wants(mode, m)]
+            unconfirmed = self.settings.get(guild_id, None, 'model_alerts_unconfirmed')
+            wanted = [
+                m for m in pending
+                if m['key'] not in posted and wants(mode, m) and (unconfirmed or not is_unconfirmed(m))
+            ]
             if not wanted:
                 continue
             channel, problem = await self._channel(guild, channel_id), ''
@@ -653,7 +710,8 @@ class ModelWatch(commands.Cog):
         if interaction.guild is None or not _can_manage(interaction.user):
             await interaction.response.send_message('Requer a permissão Gerenciar Servidor.', ephemeral=True)
             return
-        sources, latest = await asyncio.to_thread(self.store.status, 8)
+        unconfirmed = self.settings.get(interaction.guild.id, None, 'model_alerts_unconfirmed')
+        sources, latest = await asyncio.to_thread(self.store.status, 8, unconfirmed)
         await interaction.response.send_message(
             embed=await self.status_embed(interaction.guild, sources, latest), ephemeral=True,
         )
@@ -679,7 +737,7 @@ class ModelWatch(commands.Cog):
         )
         if latest:
             embed.add_field(name='Últimos encontrados', value='\n'.join(
-                f'• {display_name(m)} ({lab_label(m["lab"])}), '
+                f'• {display_name(m)} ({lab_label(m["lab"])}{"" if m["confirmed"] else ", não confirmado"}), '
                 f'{datetime.datetime.fromisoformat(m["first_seen"]).astimezone(BR_TZ):%d/%m %H:%M}'
                 for m in latest
             )[:1024], inline=False)
@@ -700,7 +758,8 @@ class ModelWatch(commands.Cog):
         can_send = perms.send_messages_in_threads if isinstance(channel, discord.Thread) else perms.send_messages
         if not (perms.view_channel and can_send and perms.embed_links):
             return f'⚠️ Não consigo postar em {channel.mention}: preciso de Ver Canal, Enviar Mensagens e Inserir Links.'
-        return f'Avisos em {channel.mention}, filtro `{mode}`.'
+        extra = ' e modelos não confirmados' if self.settings.get(guild.id, None, 'model_alerts_unconfirmed') else ''
+        return f'Avisos em {channel.mention}, filtro `{mode}`{extra}.'
 
 
 async def setup(bot: commands.Bot):

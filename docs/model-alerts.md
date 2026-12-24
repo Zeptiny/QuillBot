@@ -12,7 +12,8 @@ In Discord, with **Manage Server**:
 
 1. `/config servidor` → **Canal de alertas de modelos** → the channel (`#canal`).
 2. Optional: `/config servidor` → **Alertas de modelos** → which models to be told about.
-3. `/modelos` to check that the bot can post there and that each source is being read.
+3. Optional: `/config servidor` → **Modelos não confirmados** → `sim`, to also hear about models only resellers list ([below](#unconfirmed-models)).
+4. `/modelos` to check that the bot can post there and that each source is being read.
 
 Nothing is read until some server sets a channel. The first read happens within a minute and only records what already exists, so no alert comes out of it.
 
@@ -40,6 +41,21 @@ Replaying the 28 days up to 2026-12-24 through the sources that need no key gave
 - The same model in several sources is **one** alert. When another source lists it later, the bot edits the message (for 7 days) instead of posting again.
 - Nobody is pinged.
 
+## Unconfirmed models
+
+Off by default (`model_alerts_unconfirmed`). A model that appears only in sources that can't announce it (a reseller, or a cloud hosting another lab's model) is posted as:
+
+> **❔ Não confirmado OpenAI: gpt-9**
+> `gpt-9`
+> Texto
+> Visto em: Poe, Venice
+
+- It is posted after an hour, because resellers often list a launch minutes before the catalogs do. If a catalog or the lab lists it in that hour, only the normal alert goes out.
+- If that happens later, the normal alert goes out too and the unconfirmed message is marked **✅ Confirmado depois**.
+- The lab and the kind are guessed from the name, and `model_alerts` filters them as usual.
+- Speed tiers of a known model (`…-fast`) and community versions (`uncensored`, `unrestricted`, `abliterated`, `heretic`) are left out.
+- Expect false alarms: a known model under another name, or an old model a reseller only now added.
+
 ## Sources
 
 Sources without a key work out of the box. The others start working when you set their variable and restart the bot.
@@ -60,9 +76,9 @@ Sources without a key work out of the box. The others start working when you set
 | Moonshot API | `moonshot` | `MODEL_WATCH_MOONSHOT_KEY` | Moonshot AI |
 | Vertex AI (Model Garden) | `vertex` | `MODEL_WATCH_VERTEX_PROJECT` + Google credentials | Google |
 | Amazon Bedrock | `bedrock` | `MODEL_WATCH_BEDROCK_KEY` | Amazon |
-| Requesty, Kilo, Poe, Novita, Venice, Chutes, NVIDIA NIM, DeepInfra | `requesty`, `kilo`, `poe`, `novita`, `venice`, `chutes`, `nvidia`, `deepinfra` | none | nothing (see below) |
+| Requesty, Kilo, Poe, Novita, Venice, Chutes, NVIDIA NIM, DeepInfra | `requesty`, `kilo`, `poe`, `novita`, `venice`, `chutes`, `nvidia`, `deepinfra` | none | nothing (only unconfirmed models) |
 
-**Can announce** is whose models a source may start an alert about. Clouds and resellers add old models from other labs all the time, which would look like launches. Those only show up in the "Disponível em" and "Também em" lines of a model that its own lab's API or a catalog announced.
+**Can announce** is whose models a source may start an alert about. Clouds and resellers add old models from other labs all the time, which would look like launches. Those only show up in the "Disponível em" and "Também em" lines of a model that its own lab's API or a catalog announced, or as an [unconfirmed model](#unconfirmed-models) in servers that ask for them.
 
 ### Keys
 

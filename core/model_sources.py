@@ -7,7 +7,8 @@ what it saw before and posts the new ones.
 - ``labs`` says whose models a source may announce. A lab's own API announces
   that lab's models, a catalog (OpenRouter, Vercel) announces any lab's, and a
   reseller announces none: it hosts old models all the time, so it only adds to
-  the "available on" line of a model some other source announced.
+  the "available on" line of a model some other source announced. A model that
+  only such sources list is unconfirmed, which servers can opt in to hear about.
 - :func:`canonical` gives the same model the same name everywhere
   (``anthropic/claude-opus-5.6:batch`` and ``claude-opus-5-6``). Two labs can
   use one name (OpenAI and AssemblyAI both have a ``tts-1``), so what
@@ -180,7 +181,19 @@ def canonical(model_id: str) -> str:
     # mistral-large-4-0 and mistral-large-4, muse-video-2.0 and muse-video-2.
     name = re.sub(r'-1\.0$', '', name)
     name = re.sub(r'(?<=\d)(?:-0$|\.0(?![\d.]))', '', name)
+    name = re.sub(r'^gemini-(?=nano-banana)', '', name)  # sold under both names
     return re.sub(r'[^a-z0-9]', '', name)
+
+
+_COMMUNITY_RE = re.compile(r'uncensored|unrestricted|abliterated|heretic', re.IGNORECASE)
+_SPEED_SUFFIX_RE = re.compile(r'-(?:ultra)?fast$')
+
+
+def is_variation(model_id: str, known: set[str]) -> bool:
+    """Whether *model_id* is a speed tier of a model in *known* (canonical names) or a community remix."""
+    name = re.sub(r'-tee$', '', model_id.partition(':')[0].lower())
+    base = _SPEED_SUFFIX_RE.sub('', name)
+    return bool(_COMMUNITY_RE.search(name)) or (base != name and canonical(base) in known)
 
 
 # ---------------------------------------------------------------------------
@@ -318,9 +331,6 @@ def _bearer(key: str) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 # Catalogs: any lab's models, no key
 # ---------------------------------------------------------------------------
-
-_SPEED_SUFFIX_RE = re.compile(r'-(?:ultra)?fast$')
-
 
 def _without_speed_tiers(entries: list[Entry]) -> list[Entry]:
     """Drop ``gpt-6-sol-fast`` when ``gpt-6-sol`` is listed: the same model at another speed and price.
@@ -636,14 +646,15 @@ async def _vertex(session: aiohttp.ClientSession) -> list[Entry]:
 
 
 # ---------------------------------------------------------------------------
-# Resellers: never announce, only "also available on"
+# Resellers: never announce, only "also available on" (or unconfirmed models)
 # ---------------------------------------------------------------------------
 
 def _reseller(url: str, **params: str) -> Callable[[aiohttp.ClientSession], Awaitable[list[Entry]]]:
     async def fetch(session: aiohttp.ClientSession) -> list[Entry]:
+        ids = [str(m['id']) for m in _rows(await _get(session, url, params=params), 'data') if m.get('id')]
+        # The organization can be the lab, a host or whoever remixed the model, so the lab is a guess too.
         return [
-            Entry(str(m['id']), lab='')
-            for m in _rows(await _get(session, url, params=params), 'data') if m.get('id')
+            Entry(i, _lab_from_name(i.rsplit('/', 1)[-1], ''), kind=kind_from_name(i), guessed=True) for i in ids
         ]
 
     return fetch
