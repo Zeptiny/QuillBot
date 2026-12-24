@@ -23,7 +23,8 @@ def test_values_are_validated():
     check('choices lowercased', parse_value(SETTINGS['threads'], 'ALWAYS') == 'always')
     check('channel mention to id', parse_value(SETTINGS['wrapped_channel'], '<#123456>') == '123456')
     check('names deduplicated', parse_value(SETTINGS['aliases'], 'Pena, pena2, Pena') == 'Pena, pena2')
-    for key, raw in (('threads', 'sometimes'), ('name_trigger', 'talvez'), ('aliases', 'ab'), ('instructions', 'x' * 600)):
+    for key, raw in (('threads', 'sometimes'), ('name_trigger', 'talvez'), ('aliases', 'ab'), ('instructions', 'x' * 600),
+                     ('wrapped_channel', '²'), ('wrapped_channel', '#geral2'), ('wrapped_channel', '9' * 5000)):
         with pytest.raises(SettingError):
             parse_value(SETTINGS[key], raw)
 

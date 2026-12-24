@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime
 import logging
 import os
+import re
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -89,6 +90,21 @@ SETTINGS: dict[str, Setting] = {s.key: s for s in (
         'Canal onde a retrospectiva automática é publicada.',
     ),
     Setting(
+        'model_alerts_channel', 'guild', 'channel', '', 'Canal de alertas de modelos',
+        'Canal onde o bot avisa quando um modelo de IA novo aparece nas APIs. Vazio desliga os avisos.',
+    ),
+    Setting(
+        'model_alerts', 'guild', 'choice', 'major', 'Alertas de modelos',
+        'major: modelos de texto e tempo real dos principais laboratórios; major_media: também imagem, '
+        'vídeo, áudio e embeddings deles; all: qualquer modelo de qualquer laboratório; off: nenhum.',
+        ('major', 'major_media', 'all', 'off'),
+    ),
+    Setting(
+        'model_alerts_unconfirmed', 'guild', 'bool', False, 'Modelos não confirmados',
+        'Também avisa, marcado como não confirmado, quando um modelo só aparece em revendedores. '
+        'Pode ser outro nome de um modelo conhecido ou uma versão antiga.',
+    ),
+    Setting(
         'voice', 'guild', 'bool', False, 'Conversa por voz',
         'Deixa o bot entrar nas calls com /voz entrar e conversar por voz. Enquanto ele está '
         'na call, o áudio de quem fala vai para a IA de voz (Qwen, da Alibaba Cloud).',
@@ -116,10 +132,10 @@ def parse_value(setting: Setting, raw: Any) -> str:
             raise SettingError(f'{setting.label}: use um de {", ".join(setting.choices)}.')
         return low
     if setting.kind == 'channel':
-        digits = ''.join(c for c in text if c.isdigit())
-        if text and not digits:
-            raise SettingError(f'{setting.label}: informe um canal.')
-        return digits
+        match = re.fullmatch(r'(?:<#)?([0-9]{1,20})>?', text)
+        if text and not match:
+            raise SettingError(f'{setting.label}: informe um canal, como #canal ou o ID dele.')
+        return match[1] if match else ''
     if setting.kind == 'names':
         names = [n.strip() for n in text.split(',') if n.strip()]
         if any(len(n) < 3 or len(n) > 32 for n in names):

@@ -1,3 +1,4 @@
-# Runtime data (databases, vectors, stored action GIFs) is mounted by docker-compose
-# (./data:/app/data); keeping it out of the build context and the image.
+# Runtime data (databases, vectors, stored action GIFs) and keys come from outside the
+# image (docker-compose.yml mounts ./data and reads .env): keep them out of its layers.
+.env
 data/

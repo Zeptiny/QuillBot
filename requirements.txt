@@ -7,6 +7,8 @@ discord.py[voice]>=2.7.0,<2.8
 # davey 0.2 changed how DAVE keys rotate and discord.py 2.7 doesn't follow yet: the bot
 # joins calls but nobody hears it (Rapptz/discord.py#10549, fix pending in #10548).
 davey>=0.1.7,<0.2
+# Only for the optional Vertex AI model list (MODEL_WATCH_VERTEX_PROJECT), which takes no API key.
+google-auth[requests]>=2.30.0
 numpy>=1.26.0
 openai>=1.30.0
 Pillow>=10.0.0
