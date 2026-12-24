@@ -327,6 +327,32 @@ MONITORS_MAX_PROMPT: Final[int] = int(os.getenv('MONITORS_MAX_PROMPT', '500'))
 MONITORS_DEFAULT_COOLDOWN: Final[int] = int(os.getenv('MONITORS_DEFAULT_COOLDOWN', '60'))
 MONITORS_MIN_COOLDOWN: Final[int] = int(os.getenv('MONITORS_MIN_COOLDOWN', '10'))
 
+# --- Model alerts (new AI models posted in a channel; see docs/model-alerts.md) ---
+# Nothing is polled until a server sets `model_alerts_channel` (/config servidor).
+MODEL_WATCH_ENABLED: Final[bool] = _flag('MODEL_WATCH_ENABLED')
+MODEL_WATCH_DB_PATH: Final[str] = os.getenv('MODEL_WATCH_DB_PATH', 'data/model_watch.db')
+MODEL_WATCH_INTERVAL_MINUTES: Final[int] = max(5, int(os.getenv('MODEL_WATCH_INTERVAL_MINUTES', '10')))
+# Comma-separated source names (core/model_sources.py); empty = every source that needs no key or has one.
+MODEL_WATCH_SOURCES: Final[frozenset[str]] = frozenset(
+    s.strip().lower() for s in os.getenv('MODEL_WATCH_SOURCES', '').split(',') if s.strip()
+)
+# Keys of their own, not OPENAI_API_KEY and the like: that one usually holds the
+# key of whatever OPENAI_BASE_URL points at (OpenRouter by default).
+MODEL_WATCH_KEYS: Final[dict[str, str]] = {
+    name: os.getenv(f'MODEL_WATCH_{name.upper()}_KEY', '').strip()
+    for name in (
+        'openai', 'anthropic', 'gemini', 'xai', 'mistral', 'deepseek', 'qwen', 'zai', 'moonshot', 'bedrock',
+    )
+}
+# Model Studio keys belong to a region; this is the international (Singapore) one.
+MODEL_WATCH_QWEN_URL: Final[str] = (
+    os.getenv('MODEL_WATCH_QWEN_URL', '').strip() or 'https://dashscope-intl.aliyuncs.com/api/v1/models'
+)
+MODEL_WATCH_BEDROCK_REGION: Final[str] = os.getenv('MODEL_WATCH_BEDROCK_REGION', '').strip() or 'us-east-1'
+# Google Cloud project billed for the Vertex AI list. The credentials are the usual
+# application default ones (GOOGLE_APPLICATION_CREDENTIALS = service account file).
+MODEL_WATCH_VERTEX_PROJECT: Final[str] = os.getenv('MODEL_WATCH_VERTEX_PROJECT', '').strip()
+
 # --- Channel summaries (/resumo + summarize_channel tool) ---
 SUMMARY_ENABLED: Final[bool] = os.getenv('SUMMARY_ENABLED', 'true').strip().lower() in ('1', 'true', 'yes')
 # Model for the summary calls; a cheaper model is usually fine here.
