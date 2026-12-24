@@ -85,6 +85,16 @@ SETTINGS: dict[str, Setting] = {s.key: s for s in (
         'Canal onde a retrospectiva automática é publicada.',
     ),
     Setting(
+        'model_alerts_channel', 'guild', 'channel', '', 'Canal de alertas de modelos',
+        'Canal onde o bot avisa quando um modelo de IA novo aparece nas APIs. Vazio desliga os avisos.',
+    ),
+    Setting(
+        'model_alerts', 'guild', 'choice', 'major', 'Alertas de modelos',
+        'major: modelos de texto e tempo real dos principais laboratórios; major_media: também imagem, '
+        'vídeo, áudio e embeddings deles; all: qualquer modelo de qualquer laboratório; off: nenhum.',
+        ('major', 'major_media', 'all', 'off'),
+    ),
+    Setting(
         'voice', 'guild', 'bool', False, 'Conversa por voz',
         'Deixa o bot entrar nas calls com /voz entrar e conversar por voz. Enquanto ele está '
         'na call, o áudio de quem fala vai para a IA de voz (Qwen, da Alibaba Cloud).',

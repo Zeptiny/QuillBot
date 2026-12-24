@@ -101,6 +101,10 @@ Notes:
 
 Off by default. Set `VOICE_ENABLED=true`, `VOICE_API_KEY` and `VOICE_REALTIME_URL`, install libopus (`apt install libopus0`; the Docker image has it), then turn it on per server with `/config servidor opcao:Conversa por voz valor:sim`. See the README's *Voice Calls* section for every variable.
 
+### Optional — Model alerts
+
+Posts new AI models in a channel. Works without any key; each server turns it on with `/config servidor` → **Canal de alertas de modelos**. Keys for the labs' own APIs (`MODEL_WATCH_OPENAI_KEY`, `MODEL_WATCH_ANTHROPIC_KEY`, `MODEL_WATCH_GEMINI_KEY`…) and the Vertex AI setup are in [docs/model-alerts.md](docs/model-alerts.md).
+
 ### Optional — RAG / Docs
 
 | Variable               | Default              | Description                                              |
@@ -199,7 +203,7 @@ On first start the bot will:
 3. Load all cogs; each registers its tools and its part of the message router
 4. Index documentation from all `DOC_SOURCES` (if no cached vectors exist)
 5. Sync slash commands with Discord
-6. Start the periodic reindex loop, history backfill, scheduler, episode worker and automatic Wrapped
+6. Start the periodic reindex loop, history backfill, scheduler, episode worker, automatic Wrapped and model alerts
 
 ### Message routing
 
@@ -216,6 +220,7 @@ Every message goes through one router (`core/router.py`): passive observers (his
 | `/resumo`   | Summarize what happened in a channel                 | Yes         |
 | `/wrapped`  | Server recap: who talked most, channels, emojis…     | Optional**  |
 | `/config`   | Server and channel settings (Manage Server)          | No          |
+| `/modelos`  | Status of the new-model alerts (Manage Server)       | No          |
 | `/persona`  | The bot's personality on this server (editing needs Manage Server) | No |
 | `/memory`, `/monitor`, `/schedule` | Memories, standing triggers, scheduled tasks | Yes |
 | `/analyze`  | Analyze a server log with AI (mclo.gs, pastebin, or file) | Yes   |
@@ -261,6 +266,7 @@ QuillBot/
 │   ├── server_config.py# /config
 │   ├── persona.py      # /persona and the bot's personality per server
 │   ├── wrapped.py      # /wrapped and automatic recaps
+│   ├── model_watch.py  # New-model alerts, /modelos
 │   ├── docs_rag.py     # RAG pipeline: indexing, search, /reindex, search_docs tool
 │   ├── log_analyzer.py # Log analysis: pattern matching, /analyze, AI analysis
 │   ├── plugins.py      # External API commands: /plugin, /status, /changelog
