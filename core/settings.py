@@ -96,6 +96,11 @@ SETTINGS: dict[str, Setting] = {s.key: s for s in (
         ('major', 'major_media', 'all', 'off'),
     ),
     Setting(
+        'model_alerts_unconfirmed', 'guild', 'bool', False, 'Modelos não confirmados',
+        'Também avisa, marcado como não confirmado, quando um modelo só aparece em revendedores. '
+        'Pode ser outro nome de um modelo conhecido ou uma versão antiga.',
+    ),
+    Setting(
         'voice', 'guild', 'bool', False, 'Conversa por voz',
         'Deixa o bot entrar nas calls com /voz entrar e conversar por voz. Enquanto ele está '
         'na call, o áudio de quem fala vai para a IA de voz (Qwen, da Alibaba Cloud).',
