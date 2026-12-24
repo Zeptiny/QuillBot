@@ -8,8 +8,10 @@ what it saw before and posts the new ones.
   that lab's models, a catalog (OpenRouter, Vercel) announces any lab's, and a
   reseller announces none: it hosts old models all the time, so it only adds to
   the "available on" line of a model some other source announced.
-- :func:`canonical` gives the same model the same key everywhere
-  (``anthropic/claude-opus-5.6:batch`` and ``claude-opus-5-6``).
+- :func:`canonical` gives the same model the same name everywhere
+  (``anthropic/claude-opus-5.6:batch`` and ``claude-opus-5-6``). Two labs can
+  use one name (OpenAI and AssemblyAI both have a ``tts-1``), so what
+  identifies a model is its lab and that name together.
 
 A fetch either returns the whole list or raises :class:`SourceError`: a partial
 list would make the missing models look new on the next scan.
@@ -38,10 +40,16 @@ from config import (
 UTC = datetime.timezone.utc
 _MAX_PAGES = 50
 _MAX_DESCRIPTION = 220
+_MAX_INT = 2 ** 53  # far above any context size, and what SQLite can store
 
 
 class SourceError(Exception):
     """A source could not be read. The message is shown to admins: never put a credential in it."""
+
+
+def _clean(text: str) -> str:
+    """One line without lone surrogates (half an emoji), which neither SQLite nor Discord takes."""
+    return ' '.join(text.encode('utf-8', 'ignore').decode().split())
 
 
 @dataclass(frozen=True)
@@ -52,6 +60,7 @@ class Entry:
     lab: str
     name: str = ''  # '' when the source has none
     kind: str = 'text'  # see KINDS
+    guessed: bool = False  # the kind comes from the ID, not from the source
     url: str = ''
     context: int | None = None
     price_in: float | None = None  # US$ per 1M tokens
@@ -59,6 +68,10 @@ class Entry:
     released: datetime.date | None = None  # the model's release date, shown in the alert
     listed: datetime.datetime | None = None  # when the source added it; only tells old rows from new ones
     description: str = ''
+
+    def __post_init__(self):
+        for field in ('model_id', 'lab', 'name', 'url', 'description'):
+            object.__setattr__(self, field, _clean(getattr(self, field)))
 
 
 @dataclass(frozen=True)
@@ -99,7 +112,10 @@ _LAB_ALIASES = {
     'alibaba': 'qwen', 'zai': 'z-ai', 'zai-org': 'z-ai', 'zhipu-ai': 'z-ai',
     'moonshotai': 'moonshot', 'moonshot-ai': 'moonshot', 'meta-llama': 'meta',
     'minimaxai': 'minimax', 'mini-max': 'minimax',
-    'bfl': 'black-forest-labs', 'bytedance-seed': 'bytedance',
+    'bfl': 'black-forest-labs', 'bytedance-seed': 'bytedance', 'particle-ai': 'particle',
+    'typesafe-ai': 'typesafe', 'voyage': 'mongodb',
+    # Alibaba's other model families, as Model Studio names their providers.
+    'wan': 'qwen', 'happyhorse': 'qwen', 'happywan': 'qwen', 'qwen-domain-model': 'qwen',
 }
 _LAB_BY_NAME = [(re.compile(p), lab) for p, lab in (
     (r'gpt|chatgpt|o[1-9](-|$)|codex|sora|whisper|dall-e|text-embedding-(3|ada)|omni-moderation|tts-1', 'openai'),
@@ -132,22 +148,23 @@ def _lab_from_name(name: str, default: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Identity: the same model has the same key in every source
+# Identity: the same model has the same name in every source
 # ---------------------------------------------------------------------------
 
 _ORG_PREFIX_RE = re.compile(r'^(?:z-?ai(?:-org)?|openai|anthropic|google|mistralai|moonshotai)-(?=[a-z])')
 _DATE_SUFFIX_RE = re.compile(r'-20\d{2}-?[01]\d-?[0-3]\d$')
 _VARIANT_SUFFIX_RE = re.compile(
-    r'-(?:batch|tee|hf|base|v1|00\d|gguf|awq|gptq|onnx|mlx|nvfp4|bf16|fp\d+|int\d+)$'
+    r'-(?:batch|tee|hf|base|v1|001|gguf|awq|gptq|onnx|mlx|nvfp4|bf16|fp\d+|int\d+)$'
 )
 _ALIAS_RE = re.compile(r'(?:^|-)latest$')
 
 
 def canonical(model_id: str) -> str:
-    """The key *model_id* is known by in every source, or ``''`` for a moving alias (``…-latest``).
+    """The name *model_id* has in every source, or ``''`` for a moving alias (``…-latest``).
 
-    Drops the organization, routing variants (``:free``, ``-batch``, ``@us-east-1``), a snapshot
-    date and the precision of the published weights: none of those is a new model.
+    Drops the organization, routing variants (``:free``, ``-batch``, ``@us-east-1``), a first
+    version (``-001``, ``-v1``), a snapshot date and the precision of the published weights:
+    none of those is a new model.
     """
     if model_id.startswith('~'):
         return ''
@@ -228,7 +245,7 @@ def _prices(price_in: Any, price_out: Any) -> tuple[float | None, float | None]:
 
 
 def _int(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+    return value if isinstance(value, int) and not isinstance(value, bool) and 0 < value < _MAX_INT else None
 
 
 def _from_timestamp(value: Any) -> datetime.datetime | None:
@@ -252,8 +269,8 @@ def _date(value: datetime.datetime | None) -> datetime.date | None:
     return value.date() if value else None
 
 
-def _one_line(text: Any) -> str:
-    text = ' '.join(str(text or '').split())
+def _short(text: Any) -> str:
+    text = _clean(str(text or ''))
     return text if len(text) <= _MAX_DESCRIPTION else text[:_MAX_DESCRIPTION - 1].rstrip() + '…'
 
 
@@ -340,7 +357,7 @@ async def _openrouter(session: aiohttp.ClientSession) -> list[Entry]:
             context=_int(m.get('context_length')), price_in=price_in, price_out=price_out,
             released=_date(_from_iso(slug_date[1])) if slug_date else None,
             listed=_from_timestamp(m.get('created')),
-            description=_one_line(m.get('description')),
+            description=_short(m.get('description')),
         ))
     return _without_speed_tiers(entries)
 
@@ -366,7 +383,7 @@ async def _vercel(session: aiohttp.ClientSession) -> list[Entry]:
             _kind_from_outputs(['text'], model_id) if kind == 'text' else kind,
             context=_int(m.get('context_window')), price_in=price_in, price_out=price_out,
             released=_date(_from_timestamp(m.get('released'))),  # `created` is the same for every model
-            description=_one_line(m.get('description')),
+            description=_short(m.get('description')),
         ))
     return _without_speed_tiers(entries)
 
@@ -392,12 +409,12 @@ async def _huggingface(session: aiohttp.ClientSession) -> list[Entry]:
         entries = []
         for m in _rows(data):
             model_id, tag = str(m.get('id') or ''), m.get('pipeline_tag')
-            # A repo just created has no tag yet. Leaving it out keeps it new until
-            # it says what it is, instead of filing it under the wrong kind for good.
-            if not model_id or not tag:
+            kind = _HF_KINDS.get(str(tag))
+            # A repo just created has no tag yet: it stays new until it says what it is.
+            # The other tags are classifiers, rerankers and the like.
+            if not model_id or not kind:
                 continue
             name = model_id.rpartition('/')[2]
-            kind = _HF_KINDS.get(str(tag), 'other')
             entries.append(Entry(
                 model_id, _lab_from_org(org), name,
                 _kind_from_outputs(['text'], name) if kind == 'text' else kind,
@@ -414,36 +431,62 @@ async def _huggingface(session: aiohttp.ClientSession) -> list[Entry]:
 
 def _is_private(row: dict) -> bool:
     """A fine-tuned model of the key's own account: it must never be announced."""
-    owner = str(row.get('owned_by') or '')
+    model_id, owner = str(row.get('id') or ''), str(row.get('owned_by') or '')
     return (
-        str(row.get('id') or '').startswith('ft:')
+        model_id.startswith('ft:') or '-ft-' in model_id  # OpenAI's and Mistral's form, Alibaba's form
         or owner.startswith(('org-', 'user-'))
         or 'fine-tuned' in (row.get('type'), row.get('TYPE'))
     )
 
 
-def _openai_style_entry(row: dict, lab: str) -> Entry:
+_MONTH_DAY_RE = re.compile(r'-(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$')
+
+
+def _without_aliases(rows: list[dict]) -> list[dict]:
+    """One row per model, for lists that repeat a model under each of its ``aliases``.
+
+    A month-day snapshot goes by its undated alias when it has one (``grok-4-0709`` → ``grok-4``),
+    which is what the catalogs call it.
+    """
+    kept, aliased = [], set()
+    rows = [r for r in rows if canonical(str(r['id']))]  # "…-latest" rows would hide the model they point to
+    for row in sorted(rows, key=lambda r: -len(str(r['id']))):  # the most specific ID first
+        model_id = str(row['id'])
+        if model_id in aliased:
+            continue
+        aliases = {str(a) for a in row.get('aliases') or [] if isinstance(a, str)}
+        aliased |= aliases
+        undated = _MONTH_DAY_RE.sub('', model_id)
+        kept.append({**row, 'id': undated} if undated in aliases else row)
+    return kept
+
+
+def _openai_style_entry(row: dict, lab: str, dated: bool) -> Entry:
     """An entry from the ``/models`` shape OpenAI set, with the extra fields some labs add to it."""
     model_id = str(row['id'])
     outputs = row.get('output_modalities')
+    declared = isinstance(outputs, list) and bool(outputs)
     return Entry(
         model_id, _lab_from_name(model_id, lab), str(row.get('name') or ''),
-        _kind_from_outputs(outputs, model_id) if isinstance(outputs, list) and outputs else kind_from_name(model_id),
+        _kind_from_outputs(outputs, model_id) if declared else kind_from_name(model_id), guessed=not declared,
         context=_int(row.get('context_window')) or _int(row.get('context_length')) or _int(row.get('max_context_length')),
         released=_date(_from_iso(row.get('released_at'))),
+        listed=_from_timestamp(row.get('created')) if dated else None,
     )
 
 
-def _lab_api(url: str, key: str, lab: str) -> Callable[[aiohttp.ClientSession], Awaitable[list[Entry]]]:
-    """A lab whose list endpoint follows OpenAI's shape."""
+def _lab_api(
+    url: str, key: str, lab: str, *, dated: bool = False,
+) -> Callable[[aiohttp.ClientSession], Awaitable[list[Entry]]]:
+    """A lab whose list endpoint follows OpenAI's shape; *dated* if its ``created`` is a real date."""
 
     async def fetch(session: aiohttp.ClientSession) -> list[Entry]:
-        entries, params = [], {}
+        rows, params = [], {}
         for _ in range(_MAX_PAGES):
             data = await _get(session, url, headers=_bearer(key), params=params)
-            entries += [_openai_style_entry(r, lab) for r in _rows(data, 'data') if r.get('id') and not _is_private(r)]
+            rows += [r for r in _rows(data, 'data') if r.get('id') and not _is_private(r)]
             if not data.get('has_more') or not data.get('last_id'):
-                return entries
+                return [_openai_style_entry(r, lab, dated) for r in _without_aliases(rows)]
             params = {'after': data['last_id']}
         raise SourceError('páginas demais')
 
@@ -477,8 +520,8 @@ async def _gemini(session: aiohttp.ClientSession) -> list[Entry]:
             model_id = str(m.get('name') or '').removeprefix('models/')
             if model_id:
                 entries.append(Entry(
-                    model_id, 'google', str(m.get('displayName') or ''), kind_from_name(model_id),
-                    context=_int(m.get('inputTokenLimit')), description=_one_line(m.get('description')),
+                    model_id, 'google', str(m.get('displayName') or ''), kind_from_name(model_id), guessed=True,
+                    context=_int(m.get('inputTokenLimit')), description=_short(m.get('description')),
                 ))
         if not data.get('nextPageToken'):
             return entries
@@ -500,9 +543,11 @@ async def _qwen(session: aiohttp.ClientSession) -> list[Entry]:
             if not model_id or _is_private({'id': model_id}):
                 continue
             outputs = (m.get('inference_metadata') or {}).get('response_modality') or []
+            provider = m.get('provider')  # it also hosts Kling, Vidu, Xiaomi…
             entries.append(Entry(
-                model_id, _lab_from_name(model_id, 'qwen'), str(m.get('name') or ''),
-                _kind_from_outputs(outputs, model_id) if outputs else kind_from_name(model_id),
+                model_id, _lab_from_org(str(provider)) if provider else _lab_from_name(model_id, 'qwen'),
+                str(m.get('name') or ''),
+                _kind_from_outputs(outputs, model_id) if outputs else kind_from_name(model_id), guessed=not outputs,
                 context=_int((m.get('model_info') or {}).get('context_window')),
                 released=_date(_from_iso(m.get('published_time'))),
             ))
@@ -521,7 +566,8 @@ async def _qwen(session: aiohttp.ClientSession) -> list[Entry]:
 # Clouds: announce their own models, list everyone else's
 # ---------------------------------------------------------------------------
 
-_BEDROCK_ID_RE = re.compile(r'^([a-z0-9]+)\.(.+?)(?:-v?\d+:\d+.*)?$')
+# "-v1:0" and "-1:0" are a first version; a later one ("-v2:0") stays in the name.
+_BEDROCK_ID_RE = re.compile(r'^([a-z0-9]+)\.(.+?)(?:-v?1(?=:))?(?::\d+.*)?$')
 
 
 async def _bedrock(session: aiohttp.ClientSession) -> list[Entry]:
@@ -582,7 +628,7 @@ async def _vertex(session: aiohttp.ClientSession) -> list[Entry]:
                 org, name = match.groups()
                 # Model Garden also has Google's older vision and tabular models, and doesn't say which is which.
                 default = 'text' if _lab_from_name(name, '') else 'other'
-                entries.append(Entry(f'{org}/{name}', _lab_from_org(org), kind=kind_from_name(name, default)))
+                entries.append(Entry(f'{org}/{name}', _lab_from_org(org), kind=kind_from_name(name, default), guessed=True))
         if not data.get('nextPageToken'):
             return entries
         params = {**base, 'pageToken': data['nextPageToken']}
@@ -618,10 +664,10 @@ def _keyed(key: str, label: str, fetch: Callable, labs: set[str]) -> Source:
 SOURCES: dict[str, Source] = {s.key: s for s in (
     Source('openrouter', 'OpenRouter', _openrouter, None),
     Source('vercel', 'Vercel AI Gateway', _vercel, None),
-    _keyed('openai', 'OpenAI API', _lab_api('https://api.openai.com/v1/models', 'openai', 'openai'), {'openai'}),
+    _keyed('openai', 'OpenAI API', _lab_api('https://api.openai.com/v1/models', 'openai', 'openai', dated=True), {'openai'}),
     _keyed('anthropic', 'Anthropic API', _anthropic, {'anthropic'}),
     _keyed('gemini', 'Google AI Studio', _gemini, {'google'}),
-    _keyed('xai', 'xAI API', _lab_api('https://api.x.ai/v1/models', 'xai', 'x-ai'), {'x-ai'}),
+    _keyed('xai', 'xAI API', _lab_api('https://api.x.ai/v1/models', 'xai', 'x-ai', dated=True), {'x-ai'}),
     _keyed('mistral', 'Mistral API', _lab_api('https://api.mistral.ai/v1/models', 'mistral', 'mistral'), {'mistral'}),
     _keyed('deepseek', 'DeepSeek API', _lab_api('https://api.deepseek.com/models', 'deepseek', 'deepseek'), {'deepseek'}),
     _keyed('qwen', 'Alibaba Model Studio', _qwen, {'qwen'}),

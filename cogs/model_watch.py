@@ -6,13 +6,14 @@ what is new, one message per lab. No LLM call and no announcement page is
 involved: a model is new when an API starts listing it.
 
 - The first read of a source only records it, and so does the first one after
-  a week without it: otherwise every model it has would be "new".
+  a week without it: otherwise every model it has would be "new". A launch
+  caught in such a read is still announced once another source lists it.
 - A model listed by several sources is one alert. Sources that list it later
   are added by editing that message, for a few days.
 - Nothing is read until a server sets ``model_alerts_channel`` with
   ``/config servidor``; ``model_alerts`` says which models it wants.
-- An alert stays pending until Discord takes it, so a restart or an outage
-  between finding a model and posting it doesn't lose it.
+- What is left to post or edit is in the database, so a restart, an outage or
+  a missing permission delays an alert instead of losing it.
 
 ``/modelos`` shows admins the state of each source and the latest finds.
 """
@@ -56,7 +57,8 @@ _RESYNC_AFTER = datetime.timedelta(days=7)
 _FLOOD_MODELS, _FLOOD_SHARE = 20, 0.25
 # A row dated before this is an old model the source only now listed, not a launch.
 _MAX_AGE = datetime.timedelta(days=45)
-_PENDING_FOR = datetime.timedelta(hours=24)  # how long an alert Discord refused is retried
+_JUST_OUT = datetime.timedelta(days=3)  # how recent a launch a silent read recorded can still be announced
+_PENDING_FOR = datetime.timedelta(hours=24)  # how long an alert that can't be posted is retried
 _EDIT_FOR = datetime.timedelta(days=7)  # how long new sources are added to a posted alert
 
 # Discord allows 6000 characters per embed: 8 models of up to 700 leave room for the title.
@@ -67,6 +69,8 @@ _MAJOR_KINDS = {
     'major': frozenset({'text', 'realtime'}),
     'major_media': frozenset(KINDS) - {'other'},
 }
+# What sending can raise: discord.py lets connection errors (OSError covers timeouts) through.
+_SEND_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError)
 _SAFE_URL_RE = re.compile(r'https://[\w./:@~%-]+')
 
 
@@ -97,6 +101,18 @@ def _is_old(entry: Entry, now: datetime.datetime) -> bool:
     return entry.released is not None and now.date() - entry.released > _MAX_AGE
 
 
+def _is_launch(model: dict, entry: Entry, now: datetime.datetime) -> bool:
+    """Whether everything known about the date of *model* says it came out in the last days."""
+    dates = [d for d in (_day(model['released']), entry.released) if d]
+    if not dates and entry.listed is not None:
+        dates = [entry.listed.date()]
+    return bool(dates) and now.date() - min(dates) <= _JUST_OUT
+
+
+def _day(iso: str | None) -> datetime.date | None:
+    return datetime.date.fromisoformat(iso) if iso else None
+
+
 # ---------------------------------------------------------------------------
 # Store
 # ---------------------------------------------------------------------------
@@ -123,6 +139,8 @@ class ModelStore:
                     error TEXT NOT NULL DEFAULT '',
                     models INTEGER NOT NULL DEFAULT 0
                 );
+                -- key: "lab/canonical name", or "/canonical name" in a source that can't
+                -- announce the model and so only says where it is available
                 CREATE TABLE IF NOT EXISTS listings (
                     source TEXT NOT NULL,
                     key TEXT NOT NULL,
@@ -136,6 +154,7 @@ class ModelStore:
                     key TEXT PRIMARY KEY,
                     lab TEXT NOT NULL,
                     kind TEXT NOT NULL,
+                    guessed INTEGER NOT NULL,
                     name TEXT NOT NULL DEFAULT '',
                     description TEXT NOT NULL DEFAULT '',
                     context INTEGER,
@@ -143,7 +162,8 @@ class ModelStore:
                     price_out REAL,
                     released TEXT,
                     first_seen TEXT NOT NULL,
-                    status TEXT NOT NULL
+                    status TEXT NOT NULL,
+                    pending_since TEXT
                 );
                 CREATE TABLE IF NOT EXISTS posts (
                     guild_id INTEGER NOT NULL,
@@ -151,6 +171,7 @@ class ModelStore:
                     channel_id INTEGER NOT NULL,
                     message_id INTEGER NOT NULL,
                     posted_at TEXT NOT NULL,
+                    outdated INTEGER NOT NULL DEFAULT 0,  -- more sources list the model: edit the message
                     PRIMARY KEY (guild_id, key)
                 );
             """)
@@ -160,17 +181,20 @@ class ModelStore:
 
     # --- Scans ---
 
-    def record(self, results: dict[str, list[Entry] | str], now: datetime.datetime) -> set[str]:
+    def record(self, results: dict[str, list[Entry] | str], now: datetime.datetime) -> None:
         """Store one scan: each source's rows, or the error it failed with.
 
-        New models become ``pending``. Returns the models already known that
-        some source started listing, whose posted alerts are now incomplete.
+        New models become ``pending`` and the recent alerts about models that
+        more sources list now become ``outdated``.
         """
-        touched: set[str] = set()
         found: dict[str, list[tuple[Entry, bool]]] = {}  # new model → (entry, whether it can alert)
+        touched: set[str] = set()
         con = self._connect()
         try:
-            known = {r['key'] for r in con.execute('SELECT key FROM models')}
+            models = {
+                r['key']: dict(r) for r in
+                con.execute('SELECT key, kind, guessed, released, first_seen, status FROM models')
+            }
             for source in (s for s in SOURCES.values() if s.key in results):
                 result = results[source.key]
                 if isinstance(result, str):
@@ -182,8 +206,8 @@ class ModelStore:
                     continue
                 listed: dict[str, Entry] = {}
                 for entry in sorted(result, key=lambda e: len(e.model_id)):  # the shortest ID stands for its variants
-                    if key := canonical(entry.model_id):
-                        listed.setdefault(key, entry)
+                    if name := canonical(entry.model_id):
+                        listed.setdefault(f'{entry.lab if source.announces(entry) else ""}/{name}', entry)
                 before = {r['key'] for r in con.execute('SELECT key FROM listings WHERE source=?', (source.key,))}
                 new = [key for key in listed if key not in before]
                 silent = self._is_resync(con, source, before, new, now)
@@ -196,22 +220,26 @@ class ModelStore:
                     "ON CONFLICT(source) DO UPDATE SET last_ok=excluded.last_ok, error='', models=excluded.models",
                     (source.key, _iso(now), len(listed)),
                 )
+                touched.update(new)
                 for key in new:
                     entry = listed[key]
-                    if key in known:
-                        self._fill(con, key, entry)
-                        if not silent:
-                            touched.add(key)
-                    elif source.announces(entry):
-                        found.setdefault(key, []).append((entry, not silent and not _is_old(entry, now)))
+                    if not source.announces(entry):
+                        continue
+                    can_alert = not silent and not _is_old(entry, now)
+                    if key in models:
+                        self._complete(con, models[key], entry, can_alert, now)
+                    else:
+                        found.setdefault(key, []).append((entry, can_alert))
             for key, entries in found.items():
-                self._add(con, key, entries[0][0], 'pending' if any(can for _, can in entries) else 'known', now)
-                for entry, _ in entries[1:]:
-                    self._fill(con, key, entry)
+                self._add(con, key, entries, now)
+            # Compared without the lab, which some listings don't have; an edit that changes nothing does no harm.
+            con.executemany(
+                "UPDATE posts SET outdated=1 WHERE posted_at >= ? AND substr(key, instr(key, '/')) = ?",
+                [(_iso(now - _EDIT_FOR), key[key.index('/'):]) for key in touched],
+            )
             con.commit()
         finally:
             con.close()
-        return touched
 
     @staticmethod
     def _is_resync(
@@ -226,20 +254,48 @@ class ModelStore:
             return True
         return False
 
-    @staticmethod
-    def _add(con: sqlite3.Connection, key: str, entry: Entry, status: str, now: datetime.datetime) -> None:
+    def _add(
+        self, con: sqlite3.Connection, key: str, entries: list[tuple[Entry, bool]], now: datetime.datetime,
+    ) -> None:
+        """Store a new model from the sources that announced it, the first one deciding its kind."""
+        first = next((e for e, _ in entries if not e.guessed), entries[0][0])
+        pending = any(can_alert for _, can_alert in entries)
         con.execute(
-            'INSERT INTO models (key, lab, kind, name, description, context, price_in, price_out, released, '
-            'first_seen, status) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+            'INSERT INTO models (key, lab, kind, guessed, first_seen, status, pending_since) VALUES (?,?,?,?,?,?,?)',
             (
-                key, entry.lab, entry.kind, entry.name, entry.description, entry.context, entry.price_in,
-                entry.price_out, entry.released.isoformat() if entry.released else None, _iso(now), status,
+                key, first.lab, first.kind, first.guessed, _iso(now),
+                'pending' if pending else 'known', _iso(now) if pending else None,
             ),
         )
+        for entry, _ in entries:
+            self._fill(con, key, entry)
+
+    def _complete(
+        self, con: sqlite3.Connection, model: dict, entry: Entry, can_alert: bool, now: datetime.datetime,
+    ) -> None:
+        """Bring a known model up to date with *entry*, and announce it if it should have been.
+
+        That is a launch a silent read had only recorded, or a model whose kind had been guessed
+        wrong. Servers that already got the alert don't get it again (see ``posts``).
+        """
+        kind = entry.kind if model['guessed'] and not entry.guessed else model['kind']
+        missed = (
+            _is_launch(model, entry, now) if model['status'] == 'known'
+            else kind != model['kind'] and model['first_seen'] >= _iso(now - _EDIT_FOR)
+        )
+        if can_alert and missed:
+            con.execute(
+                "UPDATE models SET status='pending', pending_since=? WHERE key=?", (_iso(now), model['key']),
+            )
+            model['status'] = 'pending'
+        if not entry.guessed:
+            con.execute('UPDATE models SET kind=?, guessed=0 WHERE key=?', (kind, model['key']))
+            model.update(kind=kind, guessed=0)
+        self._fill(con, model['key'], entry)
 
     @staticmethod
     def _fill(con: sqlite3.Connection, key: str, entry: Entry) -> None:
-        """Complete a model with what *entry* knows and earlier sources didn't."""
+        """Add the details *entry* has and earlier sources didn't."""
         con.execute(
             "UPDATE models SET name=CASE name WHEN '' THEN ? ELSE name END, "
             "description=CASE description WHEN '' THEN ? ELSE description END, "
@@ -258,18 +314,22 @@ class ModelStore:
         models = [dict(r) for r in con.execute(f'SELECT * FROM models {where}', tuple(args))]
         order = list(SOURCES)
         for model in models:
-            rows = con.execute('SELECT source, model_id, url FROM listings WHERE key=?', (model['key'],))
+            rows = con.execute(
+                'SELECT source, model_id, url FROM listings WHERE key IN (?, ?)',
+                (model['key'], model['key'][model['key'].index('/'):]),
+            )
             model['listings'] = sorted(
                 (dict(r) for r in rows if r['source'] in SOURCES), key=lambda r: order.index(r['source']),
             )
         return models
 
     def pending(self, now: datetime.datetime) -> list[dict]:
-        """Models still to be posted; those Discord kept refusing for too long are given up on."""
+        """Models still to be posted; those that couldn't be for too long are given up on."""
         con = self._connect()
         try:
             con.execute(
-                "UPDATE models SET status='done' WHERE status='pending' AND first_seen < ?", (_iso(now - _PENDING_FOR),),
+                "UPDATE models SET status='done' WHERE status='pending' AND pending_since < ?",
+                (_iso(now - _PENDING_FOR),),
             )
             con.commit()
             return self._load(con, "WHERE status='pending' ORDER BY lab, key", ())
@@ -304,17 +364,28 @@ class ModelStore:
         finally:
             con.close()
 
-    def recent_posts(self, keys: set[str], now: datetime.datetime) -> list[tuple[int, int, int, list[dict]]]:
-        """(guild, channel, message, its models) for each recent alert about any of *keys*."""
+    def outdated_posts(self, now: datetime.datetime) -> list[tuple[int, int, int, list[dict]]]:
+        """(guild, channel, message, its models) for each alert that more sources have to be added to."""
         con = self._connect()
         try:
-            messages: dict[tuple[int, int, int], list[str]] = {}
-            for r in con.execute('SELECT * FROM posts WHERE posted_at >= ?', (_iso(now - _EDIT_FOR),)):
-                messages.setdefault((r['guild_id'], r['channel_id'], r['message_id']), []).append(r['key'])
+            messages = con.execute(
+                'SELECT DISTINCT guild_id, channel_id, message_id FROM posts WHERE outdated=1 AND posted_at >= ?',
+                (_iso(now - _EDIT_FOR),),
+            ).fetchall()
             return [
-                (*message, self._load(con, f'WHERE key IN ({",".join("?" * len(in_it))}) ORDER BY lab, key', in_it))
-                for message, in_it in messages.items() if keys.intersection(in_it)
+                (*m, self._load(
+                    con, 'WHERE key IN (SELECT key FROM posts WHERE guild_id=? AND message_id=?) ORDER BY lab, key',
+                    (m['guild_id'], m['message_id']),
+                )) for m in messages
             ]
+        finally:
+            con.close()
+
+    def mark_updated(self, guild_id: int, message_id: int) -> None:
+        con = self._connect()
+        try:
+            con.execute('UPDATE posts SET outdated=0 WHERE guild_id=? AND message_id=?', (guild_id, message_id))
+            con.commit()
         finally:
             con.close()
 
@@ -350,8 +421,10 @@ def _usd(value: float) -> str:
 
 def display_name(model: dict) -> str:
     """The model's name, or its ID when no source gives one; safe to put in a message."""
-    name = model['name'] or (model['listings'][0]['model_id'].rsplit('/', 1)[-1] if model.get('listings') else model['key'])
-    return discord.utils.escape_markdown(' '.join(name.split()))[:_FIELD_NAME]
+    name = model['name'] or (
+        model['listings'][0]['model_id'] if model.get('listings') else model['key']
+    ).rsplit('/', 1)[-1]
+    return discord.utils.escape_markdown(name)[:_FIELD_NAME]
 
 
 def _source_link(listing: dict) -> str:
@@ -436,7 +509,8 @@ class ModelWatch(commands.Cog):
         self.store = ModelStore(MODEL_WATCH_DB_PATH)
         self.sources = enabled_sources()
         self.session: aiohttp.ClientSession | None = None
-        self._errors: dict[str, str] = {}
+        self._errors: dict[str, str] = {}  # last error per source
+        self._post_errors: dict[int, str] = {}  # last error per server
         self._task: asyncio.Task | None = None
 
     async def cog_load(self) -> None:
@@ -455,7 +529,7 @@ class ModelWatch(commands.Cog):
         found = []
         for guild_id, channel_id in self.settings.guilds_with('model_alerts_channel').items():
             mode = self.settings.get(guild_id, None, 'model_alerts')
-            if channel_id and mode != 'off':
+            if channel_id.isascii() and channel_id.isdigit() and mode != 'off':
                 found.append((guild_id, int(channel_id), mode))
         return found
 
@@ -479,10 +553,9 @@ class ModelWatch(commands.Cog):
         """Read every source, post what is new and complete the alerts already posted."""
         ready = [s for s in self.sources if s.ready]
         results = dict(zip([s.key for s in ready], await asyncio.gather(*(self._read(s) for s in ready))))
-        touched = await asyncio.to_thread(self.store.record, results, now)
+        await asyncio.to_thread(self.store.record, results, now)
         await self.post_pending(now)
-        if touched:
-            await self._update_posts(touched, now)
+        await self.update_posts(now)
 
     async def _read(self, source: Source) -> list[Entry] | str:
         """The source's models, or why it couldn't be read: one bad source never stops the others."""
@@ -504,55 +577,72 @@ class ModelWatch(commands.Cog):
 
     # --- Posting ---
 
-    def _channel(self, guild_id: int, channel_id: int) -> Any:
-        guild = self.bot.get_guild(guild_id)
-        channel = guild.get_channel_or_thread(channel_id) if guild else None
+    @staticmethod
+    async def _channel(guild: Any, channel_id: int) -> Any:
+        """The channel or thread to post in, or None if there is none that takes messages."""
+        channel = guild.get_channel_or_thread(channel_id)
+        if channel is None:
+            try:
+                channel = await guild.fetch_channel(channel_id)  # archived threads aren't cached
+            except (*_SEND_ERRORS, discord.InvalidData):
+                return None
         return channel if hasattr(channel, 'send') else None  # a category or a forum has nowhere to post
 
     async def post_pending(self, now: datetime.datetime) -> int:
-        """Post the pending models in every server that wants them; returns how many messages went out."""
+        """Post the pending models in every server that wants them; returns how many messages went out.
+
+        Models stay pending while some server couldn't get them; the others don't get them twice.
+        """
         pending = await asyncio.to_thread(self.store.pending, now)
         if not pending:
             return 0
         sent, retry = 0, False
         for guild_id, channel_id, mode in self.subscribers():
-            channel = self._channel(guild_id, channel_id)
-            if channel is None:
-                # Right after a reconnect the server is known but its channels aren't yet.
-                if getattr(self.bot.get_guild(guild_id), 'unavailable', False):
-                    retry = True
-                else:
-                    logger.warning('[models] guild %s: channel %s not found', guild_id, channel_id)
+            guild = self.bot.get_guild(guild_id)
+            if guild is None:  # the bot left it
                 continue
             posted = await asyncio.to_thread(self.store.posted_keys, guild_id)
-            for models in by_message([m for m in pending if m['key'] not in posted and wants(mode, m)]):
+            wanted = [m for m in pending if m['key'] not in posted and wants(mode, m)]
+            if not wanted:
+                continue
+            channel, problem = await self._channel(guild, channel_id), ''
+            if channel is None:
+                problem = f'channel {channel_id} not found'
+            for models in by_message(wanted) if channel is not None else ():
                 try:
                     message = await channel.send(embed=build_embed(models), allowed_mentions=_NO_PING)
-                except (discord.Forbidden, discord.NotFound):
-                    logger.warning('[models] guild %s: not allowed to post in channel %s', guild_id, channel_id)
-                    break
-                except discord.HTTPException:
-                    logger.exception('[models] guild %s: could not post, will retry', guild_id)
-                    retry = True
+                except _SEND_ERRORS as e:
+                    if getattr(e, 'status', None) == 400:  # this message is invalid and always will be
+                        logger.error('[models] Discord refused the alert for %s: %s', [m['key'] for m in models], e)
+                        continue
+                    problem = f'{type(e).__name__}: {e}'
                     break
                 sent += 1
                 await asyncio.to_thread(
                     self.store.mark_posted, guild_id, channel_id, message.id, [m['key'] for m in models], now,
                 )
+            retry = retry or bool(problem)
+            if problem and problem != self._post_errors.get(guild_id):  # once per change, not once per try
+                logger.warning('[models] guild %s: could not post, will retry: %s', guild_id, problem)
+            self._post_errors[guild_id] = problem
         if not retry:
             await asyncio.to_thread(self.store.finish, [m['key'] for m in pending])
         return sent
 
-    async def _update_posts(self, keys: set[str], now: datetime.datetime) -> None:
-        """Edit the recent alerts about *keys*, which more sources list now."""
-        for guild_id, channel_id, message_id, models in await asyncio.to_thread(self.store.recent_posts, keys, now):
-            channel = self._channel(guild_id, channel_id)
+    async def update_posts(self, now: datetime.datetime) -> None:
+        """Edit the recent alerts about models that more sources list now."""
+        for guild_id, channel_id, message_id, models in await asyncio.to_thread(self.store.outdated_posts, now):
+            guild = self.bot.get_guild(guild_id)
+            channel = await self._channel(guild, channel_id) if guild is not None else None
             if channel is None:
                 continue
             try:
                 await channel.get_partial_message(message_id).edit(embed=build_embed(models))
-            except discord.HTTPException as e:  # deleted, or no longer allowed
-                logger.info('[models] could not update alert %s: %s', message_id, e)
+            except _SEND_ERRORS as e:
+                if getattr(e, 'status', None) not in (400, 403, 404):
+                    continue  # next scan tries again
+                logger.info('[models] alert %s can no longer be updated: %s', message_id, e)
+            await asyncio.to_thread(self.store.mark_updated, guild_id, message_id)
 
     # --- /modelos ---
 
@@ -565,10 +655,12 @@ class ModelWatch(commands.Cog):
             return
         sources, latest = await asyncio.to_thread(self.store.status, 8)
         await interaction.response.send_message(
-            embed=self.status_embed(interaction.guild, sources, latest), ephemeral=True,
+            embed=await self.status_embed(interaction.guild, sources, latest), ephemeral=True,
         )
 
-    def status_embed(self, guild: discord.Guild, sources: dict[str, dict], latest: list[dict]) -> discord.Embed:
+    async def status_embed(
+        self, guild: discord.Guild, sources: dict[str, dict], latest: list[dict],
+    ) -> discord.Embed:
         embed = discord.Embed(title='🛰️ Alertas de modelos', color=discord.Color.blurple())
         lines = []
         for source in self.sources:
@@ -582,7 +674,9 @@ class ModelWatch(commands.Cog):
             else:
                 read = int(datetime.datetime.fromisoformat(row['last_ok']).timestamp())
                 lines.append(f'🟢 {source.label}: {row["models"]} modelos, <t:{read}:R>')
-        embed.description = f'{self._destination(guild)}\n\n**Fontes** (a cada {MODEL_WATCH_INTERVAL_MINUTES} min)\n' + '\n'.join(lines)
+        embed.description = (
+            f'{await self._destination(guild)}\n\n**Fontes** (a cada {MODEL_WATCH_INTERVAL_MINUTES} min)\n' + '\n'.join(lines)
+        )
         if latest:
             embed.add_field(name='Últimos encontrados', value='\n'.join(
                 f'• {display_name(m)} ({lab_label(m["lab"])}), '
@@ -591,7 +685,7 @@ class ModelWatch(commands.Cog):
             )[:1024], inline=False)
         return embed
 
-    def _destination(self, guild: discord.Guild) -> str:
+    async def _destination(self, guild: discord.Guild) -> str:
         """Where this server's alerts go, or what keeps them from going out."""
         channel_id = self.settings.get(guild.id, None, 'model_alerts_channel')
         mode = self.settings.get(guild.id, None, 'model_alerts')
@@ -599,7 +693,7 @@ class ModelWatch(commands.Cog):
             return 'Desligado: escolha um canal com `/config servidor` → **Canal de alertas de modelos**.'
         if mode == 'off':
             return 'Desligado: **Alertas de modelos** está em `off` no `/config servidor`.'
-        channel = self._channel(guild.id, int(channel_id))
+        channel = await self._channel(guild, int(channel_id))
         if channel is None:
             return f'⚠️ Não encontro o canal <#{channel_id}>, ou ele não aceita mensagens.'
         perms = channel.permissions_for(guild.me)

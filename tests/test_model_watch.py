@@ -3,6 +3,7 @@
 import datetime
 from types import SimpleNamespace as NS
 
+import aiohttp
 import discord
 import pytest
 
@@ -46,9 +47,9 @@ def test_first_read_is_silent_then_only_the_new_model_alerts(store):
     check('nothing on the first read', store.pending(T0) == [])
     store.record({'openrouter': [*OLD, OPUS]}, T0 + MIN)
     models = store.pending(T0 + MIN)
-    check('one alert', [m['key'] for m in models] == ['claudeopus56'], models)
+    check('one alert', [m['key'] for m in models] == ['anthropic/claudeopus56'], models)
     check('with its details', models[0]['context'] == 1_000_000 and models[0]['released'] == '2026-12-21', models[0])
-    store.finish(['claudeopus56'])
+    store.finish(['anthropic/claudeopus56'])
     store.record({'openrouter': OLD}, T0 + 2 * MIN)
     store.record({'openrouter': [*OLD, OPUS]}, T0 + 3 * MIN)
     check('a model that blinks out and back is not new', store.pending(T0 + 3 * MIN) == [])
@@ -59,7 +60,7 @@ def test_a_new_source_records_what_it_has_without_alerting(store):
     store.record({'openrouter': OLD, 'openai': [entry('gpt-6-internal', 'openai')]}, T0 + MIN)
     check('key added later: silent', store.pending(T0 + MIN) == [])
     store.record({'openrouter': [*OLD, OPUS], 'anthropic': [entry('claude-opus-5-6')]}, T0 + 2 * MIN)
-    check('but a known source still announces what both list', pending_ids(store, T0 + 2 * MIN) == ['claudeopus56'])
+    check('but a known source still announces what both list', pending_ids(store, T0 + 2 * MIN) == ['anthropic/claudeopus56'])
 
 
 def test_a_long_gap_or_a_flood_resyncs_silently(store):
@@ -79,11 +80,11 @@ def test_errors_keep_the_last_good_read(store):
     store.record({'openrouter': 'HTTP 500'}, T0 + MIN)
     check('shown', store.status(5)[0]['openrouter']['error'] == 'HTTP 500')
     store.record({'openrouter': [*OLD, OPUS]}, T0 + 2 * MIN)
-    check('the next good read still finds the model', pending_ids(store, T0 + 2 * MIN) == ['claudeopus56'])
+    check('the next good read still finds the model', pending_ids(store, T0 + 2 * MIN) == ['anthropic/claudeopus56'])
     check('error cleared', store.status(5)[0]['openrouter']['error'] == '')
     store.record({'vercel': 'HTTP 500'}, T0)
     store.record({'vercel': OLD}, T0 + MIN)
-    check('a source whose first read failed starts silent', pending_ids(store, T0 + 2 * MIN) == ['claudeopus56'])
+    check('a source whose first read failed starts silent', pending_ids(store, T0 + 2 * MIN) == ['anthropic/claudeopus56'])
 
 
 def test_old_models_a_source_only_now_lists_do_not_alert(store):
@@ -94,7 +95,7 @@ def test_old_models_a_source_only_now_lists_do_not_alert(store):
         # OpenRouter says when it added the model: old weights, but new there.
         'openrouter': [*OLD, entry('acme/late', 'acme', released=datetime.date(2026, 1, 1), listed=T0)],
     }, T0 + MIN)
-    check('only the one just added', pending_ids(store, T0 + MIN) == ['late'], pending_ids(store, T0 + MIN))
+    check('only the one just added', pending_ids(store, T0 + MIN) == ['acme/late'], pending_ids(store, T0 + MIN))
 
 
 def test_only_some_sources_announce(store):
@@ -105,9 +106,9 @@ def test_only_some_sources_announce(store):
         'qwen': [*OLD, entry('glm-9', 'z-ai')],
         'openrouter': OLD,
     }, T0 + MIN)
-    check("a reseller, or a cloud hosting another lab's model, doesn't", pending_ids(store, T0 + MIN) == ['nova9'])
+    check("a reseller, or a cloud hosting another lab's model, doesn't", pending_ids(store, T0 + MIN) == ['amazon/nova9'])
     store.record({'openrouter': [*OLD, entry('z-ai/glm-9', 'z-ai')]}, T0 + 2 * MIN)
-    glm = next(m for m in store.pending(T0 + 2 * MIN) if m['key'] == 'glm9')
+    glm = next(m for m in store.pending(T0 + 2 * MIN) if m['key'] == 'z-ai/glm9')
     check('a catalog listing it later does', [r['source'] for r in glm['listings']] == ['openrouter', 'qwen'], glm)
 
 
@@ -115,11 +116,11 @@ def test_later_sources_fill_what_was_missing(store):
     store.record({'openai': OLD, 'openrouter': OLD}, T0)
     store.record({'openai': [*OLD, Entry('gpt-7', 'openai')], 'openrouter': OLD}, T0 + MIN)
     check('the API gives no name', store.pending(T0 + MIN)[0]['name'] == '')
-    touched = store.record(
+    store.record(
         {'openrouter': [*OLD, entry('openai/gpt-7', 'openai', name='GPT-7', price_in=1.0, price_out=2.0)]}, T0 + 2 * MIN,
     )
     model = store.pending(T0 + 2 * MIN)[0]
-    check('filled', touched == {'gpt7'} and model['name'] == 'GPT-7' and model['price_out'] == 2.0, model)
+    check('filled', model['name'] == 'GPT-7' and model['price_out'] == 2.0, model)
 
 
 def test_unposted_alerts_are_given_up_after_a_day(store):
@@ -127,6 +128,46 @@ def test_unposted_alerts_are_given_up_after_a_day(store):
     store.record({'openrouter': [*OLD, OPUS]}, T0 + MIN)
     check('kept', len(store.pending(T0 + 0.9 * DAY)) == 1)
     check('dropped', store.pending(T0 + 2 * DAY) == [] and store.pending(T0 + MIN) == [])
+
+
+def test_same_name_from_another_lab_is_another_model(store):
+    theirs = entry('deepgram/nova-3', 'deepgram', kind='audio')
+    store.record({'openrouter': [*OLD, theirs], 'poe': [entry('nova-3', '')]}, T0)
+    store.record({'openrouter': [*OLD, theirs, entry('amazon/nova-3', 'amazon')]}, T0 + MIN)
+    models = store.pending(T0 + MIN)
+    check('announced under its own lab', [(m['key'], m['kind']) for m in models] == [('amazon/nova3', 'text')], models)
+    check('a listing without a lab counts for both', [x['source'] for x in models[0]['listings']] == ['openrouter', 'poe'])
+
+
+def test_a_launch_a_silent_read_recorded_is_announced_by_the_next_source(store):
+    # The Anthropic key is added on launch day, before OpenRouter lists the model.
+    opus = entry('claude-opus-5-6', released=T0.date())
+    older = entry('claude-opus-5-1', released=datetime.date(2026, 3, 1))
+    store.record({'openrouter': OLD}, T0)
+    store.record({'openrouter': OLD, 'anthropic': [opus, older]}, T0 + MIN)
+    check('silent', store.pending(T0 + MIN) == [])
+    late = entry('anthropic/claude-opus-5.1', released=datetime.date(2026, 3, 1), listed=T0 + 2 * MIN)
+    store.record({'openrouter': [*OLD, OPUS, late]}, T0 + 2 * MIN)
+    check('the launch only, not the older model', pending_ids(store, T0 + 2 * MIN) == ['anthropic/claudeopus56'])
+
+
+def test_a_wrong_guess_about_the_kind_is_corrected_and_announced(store):
+    store.record({'openrouter': OLD, 'openai': OLD}, T0)
+    store.record({'openrouter': OLD, 'openai': [*OLD, Entry('gpt-audio-9', 'openai', kind='audio', guessed=True)]}, T0 + MIN)
+    store.finish(['openai/gptaudio9'])  # nobody on the default filter wanted an audio model
+    store.record({'openrouter': [*OLD, entry('openai/gpt-audio-9', 'openai')]}, T0 + 2 * MIN)
+    models = store.pending(T0 + 2 * MIN)
+    check('back to pending as what it is', [m['kind'] for m in models] == ['text'], models)
+    store.finish(['openai/gptaudio9'])
+    store.record({'openai': [*OLD, Entry('gpt-audio-9', 'openai', kind='audio', guessed=True)], 'openrouter': OLD}, T0 + 3 * MIN)
+    check('a guess never overrides', store.pending(T0 + 3 * MIN) == [])
+
+
+def test_broken_rows_from_an_api_can_be_stored(store):
+    store.record({'openrouter': OLD}, T0)
+    bad = entry('anthropic/claude-x', name='half an emoji \ud83d', description='\ud83d', url='https://openrouter.ai/\ud83d')
+    store.record({'openrouter': [*OLD, bad]}, T0 + MIN)
+    check('cleaned', store.pending(T0 + MIN)[0]['name'] == 'half an emoji', store.pending(T0 + MIN))
 
 
 # --- Filters and messages -----------------------------------------------------
@@ -143,7 +184,7 @@ def test_filters(mode, expected):
     check(mode, {k for k, m in models.items() if mw.wants(mode, m)} == expected)
 
 
-def model(key='claudeopus56', **over):
+def model(key='anthropic/claudeopus56', **over):
     return {
         'key': key, 'lab': 'anthropic', 'kind': 'text', 'name': 'Claude Opus 5.6', 'description': 'For work.', 'context': 1_000_000,
         'price_in': 4.0, 'price_out': 20.0, 'released': '2026-12-21', 'first_seen': T0.isoformat(), 'listings': [
@@ -170,14 +211,15 @@ def test_alert_text():
 
 
 def test_text_from_an_api_cannot_break_the_message():
-    evil = model(name='**x** [click](https://evil.example)\n@everyone', description='[free](https://evil.example)', listings=[
+    evil = model(name='**x** [click](https://evil.example) @everyone', description='[free](https://evil.example)', listings=[
         {'source': 'openrouter', 'model_id': 'a/`b`', 'url': 'https://openrouter.ai/a) [x](https://evil.example'},
     ])
     embed = mw.build_embed([evil])
     text = embed.title + embed.description
     check('their links are escaped', '\\[click](' in embed.title and '\\[free](' in embed.description, text)
     check('unsafe url dropped, backticks removed', 'Disponível em: OpenRouter' in text and '`a/b`' in text, text)
-    check('one line title', '\n' not in embed.title)
+    blank = mw.build_embed([model(name=Entry('x', '', ' \n ').name)])
+    check('a blank name falls back to the ID', blank.title.endswith('claude-opus-5.6'), blank.title)
 
 
 def test_big_alerts_stay_inside_discord_limits():
@@ -195,6 +237,10 @@ def test_prices(value, text):
 
 
 # --- Posting ------------------------------------------------------------------
+
+def http_error(kind, status):
+    return kind(NS(status=status, reason='x'), 'x')
+
 
 class Channel:
     def __init__(self, cid, fail=None):
@@ -219,12 +265,14 @@ class Channel:
         return NS(view_channel=True, send_messages=True, embed_links=self.id != 66, send_messages_in_threads=True)
 
 
-def http_error(kind, status):
-    return kind(NS(status=status, reason='x'), 'x')
+def guild(gid, *channels, archived=()):
+    async def fetch_channel(cid):
+        for x in archived:
+            if x.id == cid:
+                return x
+        raise http_error(discord.NotFound, 404)
 
-
-def guild(gid, *channels, unavailable=False):
-    return NS(id=gid, unavailable=unavailable, me=NS(), get_channel_or_thread=lambda c: next((x for x in channels if x.id == c), None))
+    return NS(id=gid, me=NS(), fetch_channel=fetch_channel, get_channel_or_thread=lambda c: next((x for x in channels if x.id == c), None))
 
 
 def make_cog(tmp_path, store, guilds, **modes):
@@ -232,7 +280,7 @@ def make_cog(tmp_path, store, guilds, **modes):
     settings.load()
     cog = mw.ModelWatch.__new__(mw.ModelWatch)
     cog.bot = NS(get_guild=lambda gid: next((g for g in guilds if g.id == gid), None))
-    cog.settings, cog.store, cog._errors, cog.session = settings, store, {}, None
+    cog.settings, cog.store, cog._errors, cog._post_errors, cog.session = settings, store, {}, {}, None
     cog.sources = [SOURCES['openrouter'], SOURCES['openai']]
     return cog
 
@@ -259,41 +307,72 @@ async def test_alerts_go_to_each_server_by_its_own_filter(tmp_path, store):
     check('not again', await cog.post_pending(T0 + 2 * MIN) == 0 and len(a.sent) == 1)
 
 
-async def test_a_failed_post_is_retried_only_where_it_failed(tmp_path, store):
-    good, down = Channel(55), Channel(56, http_error(discord.HTTPException, 503))
-    cog = make_cog(tmp_path, store, [guild(1, good), guild(2, down)])
+def found_one(store, *more):
+    store.record({'openrouter': OLD}, T0)
+    store.record({'openrouter': [*OLD, OPUS, *more]}, T0 + MIN)
+
+
+@pytest.mark.parametrize('error', [
+    http_error(discord.HTTPException, 503), http_error(discord.Forbidden, 403),
+    aiohttp.ClientConnectionError('reset'), TimeoutError(), OSError('no route'),
+])
+async def test_a_failed_post_is_retried_only_where_it_failed(tmp_path, store, error):
+    down, good = Channel(55, error), Channel(56)
+    cog = make_cog(tmp_path, store, [guild(1, down), guild(2, good)])
     subscribe(cog, 1, 55)
     subscribe(cog, 2, 56)
-    store.record({'openrouter': OLD}, T0)
-    store.record({'openrouter': [*OLD, OPUS]}, T0 + MIN)
-    await cog.post_pending(T0 + MIN)
+    found_one(store)
+    check('the next server still gets it', await cog.post_pending(T0 + MIN) == 1 and len(good.sent) == 1)
     down.fail = None
     await cog.post_pending(T0 + 2 * MIN)
-    check('the other server got it once', len(good.sent) == 1 and len(down.sent) == 1, (good.sent, down.sent))
+    check('retried only where it failed', len(good.sent) == 1 and len(down.sent) == 1, (good.sent, down.sent))
     check('settled', store.pending(T0 + 2 * MIN) == [])
 
 
-async def test_a_server_that_cannot_be_posted_to_does_not_hold_the_others(tmp_path, store):
-    good, forbidden, category = Channel(55), Channel(56, http_error(discord.Forbidden, 403)), NS(id=57)
-    cog = make_cog(tmp_path, store, [guild(1, forbidden), guild(2, category), guild(4, good)])
-    for gid, cid in ((1, 56), (2, 57), (3, 58), (4, 55)):  # no permission, a category, a server the bot left, fine
-        subscribe(cog, gid, cid)
-    store.record({'openrouter': OLD}, T0)
-    store.record({'openrouter': [*OLD, OPUS]}, T0 + MIN)
-    check('the good one is posted', await cog.post_pending(T0 + MIN) == 1 and len(good.sent) == 1)
-    check('and nothing is left to retry', store.pending(T0 + MIN) == [])
-
-
-async def test_a_server_still_loading_is_waited_for(tmp_path, store):
-    channel, guilds = Channel(55), [guild(1, unavailable=True)]
-    cog = make_cog(tmp_path, store, guilds)
+async def test_a_channel_that_is_missing_can_be_fixed_within_a_day(tmp_path, store):
+    good, category = Channel(55), NS(id=57)
+    cog = make_cog(tmp_path, store, [guild(1, good, category)])
+    subscribe(cog, 1, 57)  # a category: nowhere to post
+    subscribe(cog, 9, 58)  # a server the bot left
+    found_one(store)
+    check('nothing sent', await cog.post_pending(T0 + MIN) == 0 and len(store.pending(T0 + MIN)) == 1)
     subscribe(cog, 1, 55)
-    store.record({'openrouter': OLD}, T0)
-    store.record({'openrouter': [*OLD, OPUS]}, T0 + MIN)
+    check('sent once the channel is right', await cog.post_pending(T0 + 2 * MIN) == 1)
+    check('a server the bot left holds nothing back', store.pending(T0 + 2 * MIN) == [])
+
+
+async def test_an_archived_thread_still_gets_alerts(tmp_path, store):
+    thread = Channel(55)
+    cog = make_cog(tmp_path, store, [guild(1, archived=[thread])])
+    subscribe(cog, 1, 55)
+    found_one(store)
+    check('fetched', await cog.post_pending(T0 + MIN) == 1 and len(thread.sent) == 1)
+
+
+async def test_an_alert_discord_refuses_does_not_hold_the_next_ones(tmp_path, store):
+    channel = Channel(55)
+    cog = make_cog(tmp_path, store, [guild(1, channel)])
+    subscribe(cog, 1, 55)
+    found_one(store, entry('openai/gpt-7', 'openai'))
+    send = channel.send
+
+    async def picky(*, embed, allowed_mentions):
+        if 'Anthropic' in embed.title:
+            raise http_error(discord.HTTPException, 400)
+        return await send(embed=embed, allowed_mentions=allowed_mentions)
+
+    channel.send = picky
     await cog.post_pending(T0 + MIN)
-    guilds[0] = guild(1, channel)
-    await cog.post_pending(T0 + 2 * MIN)
-    check('posted once it loads', len(channel.sent) == 1)
+    check('the other lab is posted', [e.title for e in channel.sent] == ['🆕 OpenAI: gpt-7'], channel.sent)
+    check('the invalid one is not tried forever', store.pending(T0 + MIN) == [])
+
+
+async def test_one_bad_setting_does_not_stop_the_other_servers(tmp_path, store):
+    cog = make_cog(tmp_path, store, [])
+    subscribe(cog, 1, '²')
+    subscribe(cog, 2, '')
+    subscribe(cog, 3, 55)
+    check('skipped', cog.subscribers() == [(3, 55, 'major')], cog.subscribers())
 
 
 async def test_scan_posts_then_completes_the_alert(tmp_path, store, monkeypatch):
@@ -330,20 +409,29 @@ async def test_scan_posts_then_completes_the_alert(tmp_path, store, monkeypatch)
     check('reported', store.status(1)[0]['openai']['error'] == 'HTTP 500')
 
 
-async def test_a_deleted_alert_is_left_alone(tmp_path, store):
+async def test_edits_are_retried_until_done_or_impossible(tmp_path, store):
     channel = Channel(55)
     cog = make_cog(tmp_path, store, [guild(1, channel)])
     subscribe(cog, 1, 55)
-    store.record({'openrouter': OLD, 'anthropic': OLD}, T0)
+    store.record({'openrouter': OLD, 'anthropic': OLD, 'poe': [entry('x', '')]}, T0)
     store.record({'openrouter': [*OLD, OPUS]}, T0 + MIN)
     await cog.post_pending(T0 + MIN)
-    channel.fail = http_error(discord.NotFound, 404)
-    touched = store.record({'anthropic': [*OLD, entry('claude-opus-5-6')]}, T0 + 2 * MIN)
-    await cog._update_posts(touched, T0 + 2 * MIN)
-    check('no edit, no new message', channel.edited == [] and len(channel.sent) == 1)
+    store.record({'anthropic': [*OLD, entry('claude-opus-5-6')]}, T0 + 2 * MIN)
+    channel.fail = http_error(discord.HTTPException, 503)
+    await cog.update_posts(T0 + 2 * MIN)
     channel.fail = None
-    await cog._update_posts(touched, T0 + 30 * DAY)
-    check('old alerts are not edited', channel.edited == [])
+    await cog.update_posts(T0 + 3 * MIN)
+    check('done on the next scan', len(channel.edited) == 1 and 'Anthropic API' in channel.edited[0][1].description, channel.edited)
+    await cog.update_posts(T0 + 4 * MIN)
+    check('and only once', len(channel.edited) == 1)
+
+    store.record({'poe': [entry('x', ''), entry('claude-opus-5.6', '')]}, T0 + 5 * MIN)
+    channel.fail = http_error(discord.NotFound, 404)
+    await cog.update_posts(T0 + 5 * MIN)
+    check('a deleted alert is let go', store.outdated_posts(T0 + 5 * MIN) == [] and len(channel.sent) == 1)
+    channel.fail = None
+    store.record({'kilo': [entry('claude-opus-5.6', '')]}, T0 + 30 * DAY)
+    check('old alerts are not edited', store.outdated_posts(T0 + 30 * DAY) == [])
 
 
 # --- /modelos -----------------------------------------------------------------
@@ -351,13 +439,13 @@ async def test_a_deleted_alert_is_left_alone(tmp_path, store):
 async def test_status_command(tmp_path, store, monkeypatch):
     server = guild(1, Channel(55), Channel(66))
     cog = make_cog(tmp_path, store, [server])
-    check('off, and how to turn on', '/config servidor' in cog._destination(server))
+    check('off, and how to turn on', '/config servidor' in await cog._destination(server))
     subscribe(cog, 1, 99)
-    check('missing channel', '⚠️ Não encontro' in cog._destination(server))
+    check('missing channel', '⚠️ Não encontro' in await cog._destination(server))
     subscribe(cog, 1, 66)
-    check('missing permission', 'Inserir Links' in cog._destination(server))
+    check('missing permission', 'Inserir Links' in await cog._destination(server))
     subscribe(cog, 1, 55)
-    check('ready', cog._destination(server) == 'Avisos em <#55>, filtro `major`.', cog._destination(server))
+    check('ready', await cog._destination(server) == 'Avisos em <#55>, filtro `major`.', await cog._destination(server))
 
     cog.sources = [
         mw.Source('openrouter', 'OpenRouter', None, None), mw.Source('poe', 'Poe', None), mw.Source('vercel', 'Vercel', None, None),

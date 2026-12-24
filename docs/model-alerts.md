@@ -69,7 +69,7 @@ Sources without a key work out of the box. The others start working when you set
 - The variables are separate from the bot's own `OPENAI_API_KEY`, which usually holds the key of whatever `OPENAI_BASE_URL` points at (OpenRouter by default).
 - The bot only calls the list endpoints, which generate nothing. Where the provider allows it, use a key that can only read models.
 - An API lists what **your** account can use. A model your account has no access to doesn't show up there.
-- Fine-tuned models of your account, which OpenAI and Mistral include in the same list, are never announced.
+- Fine-tuned models of your account, which some providers include in the same list, are never announced.
 - **Alibaba Model Studio** keys belong to a region. The default endpoint is the international one; for another, set `MODEL_WATCH_QWEN_URL` to the full `…/api/v1/models` address.
 - **Amazon Bedrock** takes a [Bedrock API key](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html), allowed to call `bedrock:ListFoundationModels`. The list is per region: `MODEL_WATCH_BEDROCK_REGION`, `us-east-1` by default.
 
@@ -78,7 +78,7 @@ Sources without a key work out of the box. The others start working when you set
 This API refuses API keys and needs a Google Cloud service account. To follow only Google's own models, an AI Studio key is simpler. Vertex adds *when a model arrives on Vertex*.
 
 1. In a project with the Vertex AI API enabled, create a service account with the **Vertex AI User** and **Service Usage Consumer** roles, and download its JSON key.
-2. Put the file where the bot can read it. With Docker, `./data/` is already mounted and ignored by git.
+2. Put the file where the bot can read it. With Docker, `./data/` is already mounted, ignored by git and kept out of the image (`.dockerignore`).
 3. Set:
    ```env
    MODEL_WATCH_VERTEX_PROJECT=my-project-id
@@ -97,17 +97,20 @@ This API refuses API keys and needs a Google Cloud service account. To follow on
 ## How it decides a model is new
 
 1. Every source is read at the same time. One that fails keeps its last good list and shows its error in `/modelos`.
-2. Each ID becomes a key shared by all sources: the organization, `:free`/`:batch` variants, snapshot dates and weight precision are dropped, so `anthropic/claude-opus-5.6:batch` and `claude-opus-5-6-20261221` are both `claudeopus56`. Moving aliases (`…-latest`) are skipped.
-3. A key no source had before is a new model, unless:
+2. Each ID becomes a name shared by all sources: `:free`/`:batch` variants, a first version (`-001`, `-v1`), snapshot dates and weight precision are dropped, so `anthropic/claude-opus-5.6:batch` and `claude-opus-5-6-20261221` are both `claudeopus56`. Moving aliases (`…-latest`) are skipped. A model is identified by its lab and that name.
+3. A model no source had before is new, unless:
    - it is the source's first read, or the first after 7 days without it (everything would be new);
    - more than 20 models and more than a quarter of the source's list are new at once (it changed its IDs);
    - the source dates it more than 45 days back (an old model it only now lists).
-4. New models are stored as pending until Discord accepts the message, so a restart or an outage doesn't lose the alert. After 24 hours it gives up.
 
-Two consequences worth knowing:
+   A launch of the last 3 days that was only recorded this way is still announced when another source lists it.
+4. New models stay pending until every server that wants them has the message, so a restart, an outage, an archived thread or a missing permission delays the alert instead of losing it. After 24 hours it gives up.
+
+Worth knowing:
 
 - A new dated snapshot of a known model (`gpt-4o-2024-11-20`) is **not** a new model. A preview and its final release are two.
-- Hugging Face repos are recorded only once they have a type tag. Alerts can come a little after the repo is created.
+- When a source doesn't say what a model does (text, image…), the bot guesses from its ID. If a catalog later says otherwise, the bot corrects it and alerts the servers whose filter had left it out.
+- Hugging Face repos are recorded only once they have a type tag, so an alert can come a little after the repo is created. Classifiers and rerankers there are left out, even with `all`.
 
 ## When something looks wrong
 
@@ -124,6 +127,6 @@ The same errors go to the bot's log with the `[models]` prefix, once per change.
 
 ## Adding a source
 
-1. Write `async def _name(session) -> list[Entry]` in `core/model_sources.py`. Return the **whole** list or raise `SourceError`: with a partial one, the missing models would look new on the next read. An API in OpenAI's format needs no code: use `_lab_api(url, key, lab)`, or `_reseller(url)`.
+1. Write `async def _name(session) -> list[Entry]` in `core/model_sources.py`. Return the **whole** list or raise `SourceError`: with a partial one, the missing models would look new on the next read. An API in OpenAI's format needs no code: use `_lab_api(url, key, lab)`, or `_reseller(url)`. Set `guessed=True` on an entry whose kind you took from its ID.
 2. Add it to `SOURCES`. `labs` is whose models it may announce: `None` for any, an empty set for none. For a source with a key, use `_keyed` and add its name to `MODEL_WATCH_KEYS` in `config.py`.
 3. Add its response shape to `tests/test_model_sources.py`, and its row to the table above.

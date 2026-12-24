@@ -76,6 +76,7 @@ def test_different_models_keep_different_keys():
         'deepseek-v4.1-flash', 'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1214', 'grok-4', 'grok-4-fast',
         'gemini-4-argon', 'gemini-4-argon-preview', 'gemini-2.0-flash', 'gemini-2.5-flash', 'gpt-live-1', 'gpt-live-1.1',
         'voxtral-mini-tts-3', 'voxtral-mini-tts-3-1', 'qwen4-35b-a3b', 'qwen4-350b-a3b',
+        'gemini-embedding-001', 'gemini-embedding-002', 'text-embedding-004', 'text-embedding-005', 'nova-2-lite-v2',
     ]
     check('all apart', len({canonical(i) for i in ids}) == len(ids), sorted((canonical(i), i) for i in ids))
 
@@ -183,10 +184,11 @@ async def test_huggingface_waits_for_the_type_tag_and_needs_every_org():
         return [
             {'id': 'Qwen/Qwen5-9B', 'pipeline_tag': 'image-text-to-text', 'createdAt': '2026-12-03T02:45:46.000Z'},
             {'id': 'Qwen/Qwen5-just-uploaded', 'pipeline_tag': None, 'createdAt': '2026-12-03T02:45:46.000Z'},
+            {'id': 'Qwen/Qwen5-classifier', 'pipeline_tag': 'text-classification', 'createdAt': '2026-12-03T02:45:46.000Z'},
         ]
 
     entries, _ = await fetch('huggingface', answer)
-    check('untagged repo left for later', [e.model_id for e in entries] == ['Qwen/Qwen5-9B'], entries)
+    check('untagged repo left for later, classifier left out', [e.model_id for e in entries] == ['Qwen/Qwen5-9B'], entries)
     check('its fields', entries[0].lab == 'qwen' and entries[0].kind == 'text' and entries[0].listed.day == 3, entries[0])
     # A partial list would make the missing org's models look new next time.
     with pytest.raises(SourceError, match='HTTP 503'):
@@ -199,10 +201,11 @@ async def test_openai_pages_and_hides_private_models(keys):
     pages = {
         None: {'data': [{'id': 'gpt-6.3-astra', 'owned_by': 'system'}, {'id': 'ft:gpt-6:acme::abc', 'owned_by': 'acme'}],
                'has_more': True, 'last_id': 'x'},
-        'x': {'data': [{'id': 'gpt-6.3', 'owned_by': 'openai'}, {'id': 'our-secret-model', 'owned_by': 'org-123'}], 'has_more': False},
+        'x': {'data': [{'id': 'gpt-6.3', 'owned_by': 'openai', 'created': 1797000000}, {'id': 'our-secret-model', 'owned_by': 'org-123'}], 'has_more': False},
     }
     entries, session = await fetch('openai', lambda url, params, headers: pages[params.get('after')])
     check('both pages, no fine-tuned models', [e.model_id for e in entries] == ['gpt-6.3-astra', 'gpt-6.3'], entries)
+    check('created tells an old model the key just got access to', entries[1].listed.year == 2026 and entries[1].guessed, entries[1])
     check('two requests', len(session.calls) == 2)
     check('no name in this API', entries[0].name == '')
 
@@ -213,9 +216,22 @@ async def test_lab_lists_with_extra_fields(keys):
         {'id': 'zai-glm-5-4', 'type': 'base'},
         {'id': 'ft-by-me', 'type': 'fine-tuned'},
     ]})
-    check('own model', entries[0].lab == 'mistral' and entries[0].context == 262144 and entries[0].released.day == 17, entries[0])
-    check("another lab's model it hosts", entries[1].lab == 'z-ai' and not SOURCES['mistral'].announces(entries[1]), entries[1])
-    check('fine-tuned model hidden', len(entries) == 2, entries)
+    flash, glm = entries
+    check('own model', flash.lab == 'mistral' and flash.context == 262144 and flash.released.day == 17, flash)
+    check("another lab's model it hosts", glm.lab == 'z-ai' and not SOURCES['mistral'].announces(glm), glm)
+
+
+async def test_a_model_listed_under_its_aliases_is_one_model(keys):
+    names = ['mistral-medium-2508', 'mistral-medium', 'mistral-medium-latest']
+    entries, _ = await fetch('mistral', lambda *a: {'data': [
+        {'id': n, 'aliases': [m for m in names if m != n], 'created': 1} for n in names
+    ]})
+    check('the dated ID, so the next version is new too', [e.model_id for e in entries] == ['mistral-medium-2508'], entries)
+    check('created is the request time here', entries[0].listed is None)
+    entries, _ = await fetch('xai', lambda *a: {'data': [
+        {'id': 'grok-5-0709', 'aliases': ['grok-5', 'grok-5-latest'], 'created': 1797000000}, {'id': 'grok-6-1217', 'aliases': []},
+    ]})
+    check('a month-day snapshot goes by the name the catalogs use', sorted(e.model_id for e in entries) == ['grok-5', 'grok-6-1217'], entries)
 
 
 async def test_anthropic_pages_and_unknown_dates(keys):
@@ -252,6 +268,12 @@ async def test_qwen_pages_until_total(keys):
     entries, session = await fetch('qwen', answer)
     check('all pages', len(entries) == 3 and len(session.calls) == 2, session.calls)
     check('fields', entries[0].released == datetime.date(2026, 12, 4) and entries[0].context == 131072, entries[0])
+    entries, _ = await fetch('qwen', lambda *a: {'output': {'total': 4, 'models': [
+        {'model': 'kling-v4', 'provider': 'kling'}, {'model': 'happywan-2', 'provider': 'happywan'},
+        {'model': 'qwen-turbo-ft-202612-acme', 'provider': 'qwen'}, {'model': 'kimi-k4'},
+    ]}})
+    check('hosted models keep their lab, fine-tuned ones are hidden', [(e.model_id, e.lab) for e in entries]
+          == [('kling-v4', 'kling'), ('happywan-2', 'qwen'), ('kimi-k4', 'moonshot')], entries)
     with pytest.raises(SourceError, match='incompleta'):
         await fetch('qwen', lambda url, params, headers: {'output': {'total': 9, 'models': []}})
 
@@ -260,15 +282,15 @@ async def test_qwen_pages_until_total(keys):
 
 async def test_bedrock_ids(keys):
     ids = ['anthropic.claude-opus-5-6', 'anthropic.claude-3-sonnet-20240229-v1:0:28k', 'openai.gpt-oss-120b-1:0',
-           'deepseek.v3.2', 'amazon.nova-2-lite-v1:0']
+           'deepseek.v3.2', 'amazon.nova-2-lite-v1:0', 'amazon.titan-embed-text-v2:0', 'anthropic.claude-opus-4-1']
     entries, _ = await fetch('bedrock', lambda *a: {'modelSummaries': [
         {'modelId': i, 'outputModalities': ['TEXT'], 'modelLifecycle': {'startOfLifeTime': '2026-12-21T00:00:00Z'}} for i in ids
     ]})
     check('normalized', [e.model_id for e in entries] == [
         'anthropic/claude-opus-5-6', 'anthropic/claude-3-sonnet-20240229', 'openai/gpt-oss-120b', 'deepseek/deepseek-v3.2',
-        'amazon/nova-2-lite',
+        'amazon/nova-2-lite', 'amazon/titan-embed-text-v2', 'anthropic/claude-opus-4-1',
     ], [e.model_id for e in entries])
-    check('announces only Amazon models', [SOURCES['bedrock'].announces(e) for e in entries] == [False] * 4 + [True])
+    check('announces only Amazon models', [SOURCES['bedrock'].announces(e) for e in entries] == [False] * 4 + [True] * 2 + [False])
 
 
 async def test_vertex(monkeypatch):

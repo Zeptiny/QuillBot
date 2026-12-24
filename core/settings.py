@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime
 import logging
 import os
+import re
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -122,10 +123,10 @@ def parse_value(setting: Setting, raw: Any) -> str:
             raise SettingError(f'{setting.label}: use um de {", ".join(setting.choices)}.')
         return low
     if setting.kind == 'channel':
-        digits = ''.join(c for c in text if c.isdigit())
-        if text and not digits:
-            raise SettingError(f'{setting.label}: informe um canal.')
-        return digits
+        match = re.fullmatch(r'(?:<#)?([0-9]{1,20})>?', text)
+        if text and not match:
+            raise SettingError(f'{setting.label}: informe um canal, como #canal ou o ID dele.')
+        return match[1] if match else ''
     if setting.kind == 'names':
         names = [n.strip() for n in text.split(',') if n.strip()]
         if any(len(n) < 3 or len(n) > 32 for n in names):
