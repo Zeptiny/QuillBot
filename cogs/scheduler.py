@@ -26,6 +26,7 @@ import re
 import sqlite3
 from typing import Any
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -56,6 +57,9 @@ _WEEKDAY_NAMES = {
 }
 _MAX_DELAY_HOURS = 24 * 365  # cap one-shot delays at ~1 year
 _CRON_SEARCH_CAP_MIN = 24 * 60 * 366  # max minutes to search forward for next fire
+# What fetching a channel can raise and is worth another try: discord.py lets connection
+# errors (OSError covers timeouts) through. NotFound and Forbidden are caught before these.
+_FETCH_RETRY_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError)
 
 
 def _now() -> datetime.datetime:
@@ -547,8 +551,24 @@ class Scheduler(commands.Cog, name='Scheduler'):
         if channel is None:
             try:
                 channel = await self.bot.fetch_channel(job['channel_id'])
-            except Exception:
-                logger.exception("[scheduler] channel %s not found for job %s", job['channel_id'], job['id'])
+            except (discord.NotFound, discord.Forbidden) as e:
+                # Deleted, or out of the bot's reach: every tick would only fail again. Paused rather
+                # than deleted, so /schedule edit can point it at another channel and /schedule resume
+                # bring it back.
+                await asyncio.to_thread(self.store.update, job['guild_id'], job['id'], status='paused')
+                logger.warning(
+                    "[scheduler] channel %s for job %s is gone or out of reach, job paused: %s",
+                    job['channel_id'], job['id'], e,
+                )
+                return
+            except _FETCH_RETRY_ERRORS as e:
+                logger.warning(
+                    "[scheduler] could not fetch channel %s for job %s, will retry: %s",
+                    job['channel_id'], job['id'], e,
+                )
+                return
+            except Exception:  # unexpected: keep the traceback, and still try again next tick
+                logger.exception("[scheduler] fetching channel %s for job %s failed", job['channel_id'], job['id'])
                 return
 
         is_once = job['type'] == 'once'
