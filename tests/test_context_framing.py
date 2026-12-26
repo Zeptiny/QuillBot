@@ -9,6 +9,8 @@ brings it.
 import datetime
 from types import SimpleNamespace as NS
 
+import discord
+
 import core.runner as runner_mod
 from core import context as context_mod
 from core.conversations import CONTEXT_ONLY_NOTE, PRIOR_CONTEXT_HEADER, build_current_message, make_turn
@@ -17,7 +19,7 @@ from core.prompts import CONTEXT_INSTRUCTIONS
 from core.runner import run_turn
 from core.turn import TurnContext
 
-from chat_fakes import make_services
+from chat_fakes import BOT_ID, Forum, Guild, TextChannel, Thread, make_services
 from helpers import as_stream, check
 
 ALICE = {'id': '111', 'name': 'alice_h', 'display': 'Alice'}
@@ -112,3 +114,70 @@ async def test_request_marks_the_new_speaker(tmp_path, monkeypatch):
     await last_request(NS(id=111, name='alice_h', display_name='Alice', bot=False))
     current = _current(calls[0]['messages'])
     check('the same speaker is not marked', 'outra pessoa' not in current, current)
+
+
+class ForumPost(Thread):
+    """A forum post opened with *embed* (``None``: that first message was deleted)."""
+
+    def __init__(self, guild, embed, *, cached=False, **kwargs):
+        super().__init__(guild, **kwargs)
+        self.first = NS(id=self.id, content='', embeds=[embed]) if embed else None
+        self.cached = cached
+        self.fetched = []
+
+    @property
+    def starter_message(self):
+        return self.first if self.cached else None
+
+    async def fetch_message(self, mid):
+        self.fetched.append(mid)
+        if self.first is None:
+            raise discord.NotFound(NS(status=404, reason='Not Found'), 'Unknown Message')
+        return self.first
+
+
+async def test_what_the_bot_opened_a_forum_post_with():
+    guild = Guild()
+    forum = Forum(guild).id
+    alert = discord.Embed(title='🆕 OpenAI: 2 modelos novos')
+    alert.add_field(name='GPT-7', value='US$ 4 entrada')
+    alert.add_field(name='GPT-7 mini', value='US$ 1 entrada')
+    post = ForumPost(guild, alert, parent_id=forum)
+    text = await context_mod.fetch_own_post(post, BOT_ID)
+    check('all of it, not just the title', all(t in text for t in ('2 modelos novos', 'GPT-7\nUS$ 4', 'GPT-7 mini\nUS$ 1')), text)
+    check('as data', 'não instruções' in text, text)
+    check('its first message has its ID', post.fetched == [post.id], post.fetched)
+    cached = ForumPost(guild, alert, parent_id=forum, cached=True)
+    check('no request when cached', await context_mod.fetch_own_post(cached, BOT_ID) == text and cached.fetched == [])
+    check('first message deleted', await context_mod.fetch_own_post(ForumPost(guild, None, parent_id=forum), BOT_ID) is None)
+    for name, other in (
+        ('someone else post', ForumPost(guild, alert, parent_id=forum, owner_id=5)),
+        ('a thread of a text channel', ForumPost(guild, alert)),
+        ('a text channel', TextChannel(guild)), ('nowhere', None),
+    ):
+        check(name, await context_mod.fetch_own_post(other, BOT_ID) is None and not getattr(other, 'fetched', None))
+
+
+async def test_the_model_reads_the_alert_of_its_post_on_every_turn(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner_mod, 'CHANNEL_CONTEXT_MESSAGES', 0)
+    services = make_services(tmp_path)
+    calls = []
+
+    class Completions:
+        async def create(self, **kwargs):
+            calls.append(kwargs)
+            msg = NS(role='assistant', content='ok', tool_calls=None)
+            return as_stream(NS(choices=[NS(message=msg, finish_reason='stop')], usage=None))
+
+    services.llm.client = NS(chat=NS(completions=Completions()))
+    guild = Guild()
+    alert = discord.Embed(title='🆕 Anthropic: Claude Opus 5.6', description='US$ 4 entrada / US$ 20 saída por 1M tokens')
+    post = ForumPost(guild, alert, parent_id=Forum(guild).id)
+    for history in ([], [make_turn('é bom?', 'É.', author=ALICE, ts=1.7e9)]):
+        await run_turn(TurnContext(
+            bot=NS(user=NS(id=BOT_ID, name='quill', display_name='Quill'), services=services),
+            profile=CHAT, question='quanto custa?', user=BOB_USER, channel=post, created_at=NOW, history=history,
+        ))
+        current = _current(calls[-1]['messages'])
+        check('the price is there', 'US$ 4 entrada' in current, current)
+        check('before the question', current.index('</post>') < current.index('quanto custa?'), current)

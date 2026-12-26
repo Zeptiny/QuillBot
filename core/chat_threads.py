@@ -17,7 +17,9 @@ its thread when someone replies to one of its messages from the channel; a
 mention or name call there starts a new conversation in the channel. Inside a thread
 the bot opened, every message reaches the bot without a mention (see
 ``core.chat_engine``); those carry ``UNPROMPTED_HEADER`` and the model may
-stay silent with ``[NO_REPLY]`` when people there talk among themselves.
+stay silent with ``[NO_REPLY]`` when people there talk among themselves. A forum
+post the bot opened (a model alert) isn't a conversation with it: people discuss
+the alert there, and call the bot like in any channel.
 """
 
 from __future__ import annotations
@@ -134,12 +136,13 @@ def thread_due(channel: Any, turn: int, mode: str | None = None) -> bool:
 
 
 def answers_unprompted(message: Any, bot_user_id: int | str) -> bool:
-    """Whether *message* reaches the bot without a mention: it was posted in a thread the bot opened."""
+    """Whether *message* reaches the bot without a mention: it was posted in a thread the bot opened to talk."""
     channel = message.channel
     return (
         CHAT_THREADS_ENABLED
         and isinstance(channel, discord.Thread)
         and str(channel.owner_id) == str(bot_user_id)
+        and not isinstance(channel.parent, discord.ForumChannel)
         and message.type in (discord.MessageType.default, discord.MessageType.reply)
     )
 

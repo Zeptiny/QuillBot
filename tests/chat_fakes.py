@@ -60,7 +60,7 @@ class Guild:
         return self.threads.get(tid)
 
     def get_channel(self, cid):
-        return None
+        return next((c for c in self.channels if c.id == cid), None)
 
     def get_channel_or_thread(self, cid):
         return self.threads.get(cid)
@@ -137,6 +137,15 @@ class TextChannel(discord.TextChannel):
         msg = Sent(self.next_id, self, kwargs)
         self.sent.append(msg)
         return msg
+
+
+class Forum(discord.ForumChannel):
+    """A forum channel, for the threads that are its posts (``parent_id``)."""
+
+    def __init__(self, guild, *, cid=20):
+        self.id = cid
+        self.name = 'modelos'
+        guild.channels.append(self)
 
 
 class Thread(discord.Thread):

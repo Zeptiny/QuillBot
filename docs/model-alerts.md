@@ -1,6 +1,6 @@
 # Model alerts
 
-The bot watches the model lists of AI providers and posts in a channel when a new model shows up, with its price, context and where it is available.
+The bot watches the model lists of AI providers and posts in a channel or forum when a new model shows up, with its price, context and where it is available.
 
 It reads the providers' **APIs**, not their news pages or changelogs: a model is new when an API starts listing it. No LLM call is involved.
 
@@ -10,7 +10,7 @@ Code: `core/model_sources.py` (one adapter per API) and `cogs/model_watch.py` (c
 
 In Discord, with **Manage Server**:
 
-1. `/config servidor` → **Canal de alertas de modelos** → the channel (`#canal`).
+1. `/config servidor` → **Canal de alertas de modelos** → the channel (`#canal`), or a forum for [one post per alert](#in-a-forum).
 2. Optional: `/config servidor` → **Alertas de modelos** → which models to be told about.
 3. Optional: `/config servidor` → **Modelos não confirmados** → `sim`, to also hear about models only resellers list ([below](#unconfirmed-models)).
 4. `/modelos` to check that the bot can post there and that each source is being read.
@@ -40,6 +40,25 @@ Replaying the 28 days up to 2026-12-24 through the sources that need no key gave
 - Models one lab releases together come in one message.
 - The same model in several sources is **one** alert. When another source lists it later, the bot edits the message (for 7 days) instead of posting again.
 - Nobody is pinged.
+
+## In a forum
+
+If the channel is a forum, each alert opens a post of its own, so people can discuss a launch in one place. Everything else works the same: filters, edits, unconfirmed models.
+
+- **Title:** the lab and the models, e.g. `Anthropic: Claude Opus 5.6`. Unconfirmed ones start with `❔`. Later edits change the message, not the title or the tags.
+- **Tags:** the bot applies the forum's tags whose name matches the alert (up to 5). It never creates tags. Case, accents and emoji in the name don't matter.
+
+  | Tag for | Names |
+  |---|---|
+  | Lab | `OpenAI`, `Anthropic`, `Google`, `Meta`, `xAI`, `Mistral`, `DeepSeek`, `Qwen` or `Alibaba`, `Z.ai`, `Moonshot`, `MiniMax`, or any other lab's name with `all` |
+  | Kind | `Texto`, `Tempo real`, `Imagem`, `Vídeo`, `Áudio`, `Embedding`, `Outro` |
+  | Unconfirmed | `Não confirmado` |
+
+- **Required tags:** if the forum requires a tag on every post, have one for each kind your filter includes (`Texto` and `Tempo real` with `major`). `/modelos` warns when some alert could end up without a tag. Such an alert waits up to 24 hours for one.
+- **Talking to the bot:** it doesn't answer every message in these posts, as it does in the threads it opens for a conversation. Mention it, reply to one of its answers or call it by name, and it answers knowing the whole alert, price included.
+- **Closed posts:** Discord doesn't let messages in an archived post be edited, so closing one within 7 days stops its updates.
+
+Discord only lets [Community servers](https://support.discord.com/hc/en-us/articles/6208479917079) create forums. To go back to a normal channel, just change the setting; posts already made stay where they are.
 
 ## Unconfirmed models
 
@@ -120,7 +139,7 @@ This API refuses API keys and needs a Google Cloud service account. To follow on
    - the source dates it more than 45 days back (an old model it only now lists).
 
    A launch of the last 3 days that was only recorded this way is still announced when another source lists it.
-4. New models stay pending until every server that wants them has the message, so a restart, an outage, an archived thread or a missing permission delays the alert instead of losing it. After 24 hours it gives up.
+4. New models stay pending until every server that wants them has the message, so a restart, an outage, an archived thread, a missing tag or a missing permission delays the alert instead of losing it. After 24 hours it gives up.
 
 Worth knowing:
 

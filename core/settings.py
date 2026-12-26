@@ -91,7 +91,8 @@ SETTINGS: dict[str, Setting] = {s.key: s for s in (
     ),
     Setting(
         'model_alerts_channel', 'guild', 'channel', '', 'Canal de alertas de modelos',
-        'Canal onde o bot avisa quando um modelo de IA novo aparece nas APIs. Vazio desliga os avisos.',
+        'Canal ou fórum onde o bot avisa quando um modelo de IA novo aparece nas APIs (no fórum, um post por aviso). '
+        'Vazio desliga os avisos.',
     ),
     Setting(
         'model_alerts', 'guild', 'choice', 'major', 'Alertas de modelos',

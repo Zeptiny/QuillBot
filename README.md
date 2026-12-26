@@ -48,7 +48,7 @@ Built with [discord.py](https://discordpy.readthedocs.io/) + RAG (Retrieval-Augm
 | **Server Tools** | JVM flags, server status checks, docs changelog |
 | **Channel Summaries** | `/resumo` and natural-language "o que perdi?" — map-reduce summaries of a channel or thread over any period, with jump links and permission checks |
 | **Monitors** | Standing triggers (channels, authors, mentions of a user, a content regex) that call the bot on matching messages; it answers like a mention, knows a monitor sent it, and may stay silent. Managed with `/monitor` or by asking the bot |
-| **Model Alerts** | Posts in a channel when a new AI model shows up in the providers' APIs (OpenRouter, OpenAI, Anthropic, AI Studio, Vertex AI and 17 more), one alert per model whatever number of sources list it. Off until a server picks a channel — [guide](docs/model-alerts.md) |
+| **Model Alerts** | Posts in a channel, or opens a forum post, when a new AI model shows up in the providers' APIs (OpenRouter, OpenAI, Anthropic, AI Studio, Vertex AI and 17 more), one alert per model whatever number of sources list it. Off until a server picks a channel — [guide](docs/model-alerts.md) |
 | **Voice Calls** | `/voz entrar`: the bot joins your voice channel and talks in real time (speech-to-speech with Qwen-Audio realtime) — hears everyone in the call, stops when talked over, optionally writes the conversation in the call's chat. Off unless configured, and each server opts in |
 | **Action GIFs** | `/hug`, `/kiss`, `/slap`, `/pat` and 23 more: an anime GIF of you doing it to someone, who can return it with a button. Done to the bot, it answers in character; asked ("dá um abraço no Bruno"), it does them itself. Counts per pair ("Ana já abraçou Bruno 5 vezes") |
 | **Persistent Memory** | The bot remembers: atomic facts about the server and its members, auto-injected into every conversation, with inline LLM writes, pinning, dedupe, full audit history and admin control. Each memory records who said it — a fact about someone told by someone else is shown as a report ("segundo Fulano") |
@@ -99,7 +99,7 @@ Talk to the bot from a slash command: the same conversation as a mention (profil
 - `threads: never` keeps every answer in the channel (and `open_thread` tells the model so)
 - The thread is opened on the asker's message (for `/chat`, on the command's response) and named by the model: the title it gave `open_thread`, or, when the bot moves the conversation on its own, a title `CHAT_THREAD_TITLE_MODEL` writes from that back-and-forth (the first question if that call fails or takes over 8 s). The channel keeps only that message; the answer goes into the thread and pings the asker, which also adds them to it. Threads archive after `CHAT_THREAD_ARCHIVE_MINUTES` idle
 - A conversation that moved keeps answering in its thread, also when someone replies to one of its messages from the channel (an archived thread is reopened). A mention or name call in the channel doesn't follow it there: it starts a new conversation answered in the channel
-- Inside a thread the bot opened, every message is for the bot — no mention needed, and an expired conversation just starts a new one there. The model is told the message didn't mention it and may answer `[NO_REPLY]` to stay silent when people are talking among themselves
+- Inside a thread the bot opened, every message is for the bot — no mention needed, and an expired conversation just starts a new one there. The model is told the message didn't mention it and may answer `[NO_REPLY]` to stay silent when people are talking among themselves. Forum posts the bot opened (model alerts) are the exception: it has to be called there, and it gets the text the post was opened with on every turn
 - No thread is opened where Discord has none (threads, forum posts, voice-channel chats, DMs) or without the Create Public Threads and Send Messages in Threads permissions; the answer stays in place. A missing permission is logged once per channel (`[threads] cannot open threads in #… the bot lacks …`), and `open_thread` tells the model which one, so it can say so instead of guessing. `CHAT_THREADS_ENABLED=false` turns all of this off
 
 #### `/ask <question> [image]`
@@ -271,7 +271,7 @@ A recap of the server over a period (`semana` = 7 days, default; `mes`; `ano`; o
 | `instructions` | channel | text the model follows in that channel ("seja direto e técnico", "aqui é papo livre") |
 | `aliases` | server | extra names the bot answers to, comma-separated |
 | `wrapped`, `wrapped_channel` | server | automatic Wrapped: `off`/`weekly`/`monthly` and where |
-| `model_alerts_channel`, `model_alerts` | server | where new AI models are announced, and which: `major`/`major_media`/`all`/`off` |
+| `model_alerts_channel`, `model_alerts` | server | where new AI models are announced (a channel, or a forum for one post per alert), and which: `major`/`major_media`/`all`/`off` |
 | `model_alerts_unconfirmed` | server | also announce, marked as unconfirmed, models only resellers list (default off) |
 | `voice` | server | allow `/voz entrar` (default off: a call's audio goes to the voice model) |
 
@@ -357,7 +357,7 @@ Raw message delete/edit events: a deleted question takes its answer with it; an 
 Messages matching a monitor's filters run the bot on them like a mention, and it may choose not to answer — see [`/monitor`](#monitor-subcommand--monitors).
 
 ### 8. Model Alerts (`model_watch`)
-Reads the providers' model lists every `MODEL_WATCH_INTERVAL_MINUTES` and posts new models in each server's `model_alerts_channel` — see the [guide](docs/model-alerts.md). Reads nothing while no server has a channel set.
+Reads the providers' model lists every `MODEL_WATCH_INTERVAL_MINUTES` and posts new models in each server's `model_alerts_channel` (one post per alert when it is a forum) — see the [guide](docs/model-alerts.md). Reads nothing while no server has a channel set.
 
 ### 9. Server History Indexing (`history_rag`)
 Background RAG over the entire Discord server's message history:
@@ -898,7 +898,7 @@ ruff check .                   # lint (rules configured in pyproject.toml)
 | `test_voice_call.py` | A call with Discord and the model faked: people (not bots) reach the model, playback, transcripts in order with who spoke, barge-in (and its setting), a new answer cutting the last, the silence tool, wake words (held, released, dropped and deleted), cut lines edited, the watchdog, ending |
 | `test_voice_receive.py` | RTP transport decryption (incl. discord.py's own packets), header extensions, the DAVE layer, opus decoding, the voice websocket hook |
 | `test_model_sources.py` | Model lists: the same key for a model across sources, kinds, each API's shape and pages, private models hidden, keys kept out of URLs and errors |
-| `test_model_watch.py` | New-model alerts: silent first read, floods, old models, filters per server, retries, edits when more sources list a model, `/modelos` |
+| `test_model_watch.py` | New-model alerts: silent first read, floods, old models, filters per server, retries, edits when more sources list a model, forum posts and their tags, `/modelos` |
 | `test_wrapped.py` | Wrapped numbers, weekly/monthly schedule, automatic posts once per period, the tool |
 
 `tests/conftest.py` puts the repo root on the import path, runs `async def` tests without a plugin, and provides a `tmpdb` fixture. `tests/helpers.py` has `check(label, condition, detail)`, a labelled assert. `tests/chat_fakes.py` has fake Discord objects and `make_engine`, a real chat engine on temp stores whose turns answer from a script. New tests go in the file for the module they cover, or a new `test_<module>.py`.

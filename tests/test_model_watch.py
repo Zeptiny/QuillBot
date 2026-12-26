@@ -299,8 +299,8 @@ def test_prices(value, text):
 
 # --- Posting ------------------------------------------------------------------
 
-def http_error(kind, status):
-    return kind(NS(status=status, reason='x'), 'x')
+def http_error(kind, status, code=0):
+    return kind(NS(status=status, reason='x'), {'code': code, 'message': 'x'})
 
 
 class Channel:
@@ -326,6 +326,34 @@ class Channel:
         return NS(view_channel=True, send_messages=True, embed_links=self.id != 66, send_messages_in_threads=True)
 
 
+class Forum(discord.ForumChannel):
+    """A forum that passes isinstance checks without a gateway; each post is a :class:`Channel`."""
+
+    def __init__(self, cid, *tags, require_tag=False, moderator=False):
+        self.id, self.moderator, self.posts, self.fail = cid, moderator, [], None
+        self._available_tags = {}
+        for i, name in enumerate(tags, start=1):
+            tag = discord.ForumTag(name=name.removeprefix('mod:'), moderated=name.startswith('mod:'))
+            tag.id = i
+            self._available_tags[i] = tag
+        self._flags = discord.ChannelFlags(require_tag=require_tag).value
+
+    def permissions_for(self, member):
+        return discord.Permissions(view_channel=True, send_messages=True, embed_links=True, manage_threads=self.moderator)
+
+    async def create_thread(self, *, name, embed, applied_tags, auto_archive_duration, allowed_mentions):
+        if self.fail:
+            raise self.fail
+        if self.flags.require_tag and not applied_tags:
+            raise http_error(discord.HTTPException, 400, 40067)
+        check('pings nobody', allowed_mentions.everyone is False and allowed_mentions.roles is False)
+        check('stays open while it can be edited', auto_archive_duration == 10080)
+        check('a title Discord takes', 0 < len(name) <= 100, name)
+        thread = Channel(self.id * 100 + len(self.posts) + 1)
+        self.posts.append(NS(name=name, embed=embed, tags=[t.name for t in applied_tags], thread=thread))
+        return NS(thread=thread, message=NS(id=thread.id))
+
+
 def guild(gid, *channels, archived=()):
     async def fetch_channel(cid):
         for x in archived:
@@ -340,10 +368,21 @@ def make_cog(tmp_path, store, guilds, **modes):
     settings = SettingsStore(str(tmp_path / 's.db'))
     settings.load()
     cog = mw.ModelWatch.__new__(mw.ModelWatch)
-    cog.bot = NS(get_guild=lambda gid: next((g for g in guilds if g.id == gid), None))
+    cog.bot = NS(
+        get_guild=lambda gid: next((g for g in guilds if g.id == gid), None),
+        get_partial_messageable=lambda cid, guild_id: messageable(guilds, cid),
+    )
     cog.settings, cog.store, cog._errors, cog._post_errors, cog.session = settings, store, {}, {}, None
     cog.sources = [SOURCES['openrouter'], SOURCES['openai']]
     return cog
+
+
+def messageable(guilds, cid):
+    """The channel or forum post *cid*; one that is gone fails with a 404 when used, as in discord.py."""
+    channels = [g.get_channel_or_thread(c) for g in guilds for c in (55, 56, 57)]
+    posts = [p.thread for c in channels if isinstance(c, Forum) for p in c.posts]
+    found = next((c for c in [*channels, *posts] if c is not None and c.id == cid), None)
+    return found or Channel(cid, http_error(discord.NotFound, 404))
 
 
 def subscribe(cog, gid, cid, mode=None):
@@ -510,6 +549,116 @@ async def test_unconfirmed_alerts_are_opt_in_and_marked_when_confirmed(tmp_path,
     await cog.update_posts(T0 + 3 * HOUR)
     check('everyone gets the normal alert', [c.sent[-1].title for c in (quiet, curious)] == ['🆕 OpenAI: GPT-9'] * 2)
     check('and the first message is marked', [m for m, _ in curious.edited] == [1001] and '✅' in curious.edited[0][1].description, curious.edited)
+
+
+# --- Forums -------------------------------------------------------------------
+
+async def test_in_a_forum_each_alert_is_a_post_that_is_kept_up_to_date(tmp_path, store):
+    forum = Forum(55, 'Anthropic', 'texto', 'OpenAI', '🔥')
+    cog = make_cog(tmp_path, store, [guild(1, forum)])
+    subscribe(cog, 1, 55)
+    store.record({'openrouter': OLD, 'anthropic': OLD}, T0)
+    store.record({'openrouter': [*OLD, OPUS, entry('openai/gpt-7', 'openai')]}, T0 + MIN)
+    check('one post per lab', await cog.post_pending(T0 + MIN) == 2)
+    check('titles', [p.name for p in forum.posts] == ['Anthropic: Claude Opus 5.6', 'OpenAI: gpt-7'], forum.posts)
+    check('the tags that fit', [p.tags for p in forum.posts] == [['Anthropic', 'texto'], ['OpenAI', 'texto']], forum.posts)
+    check('the alert itself', 'US$ 4 entrada' in forum.posts[0].embed.description)
+    check('not again', await cog.post_pending(T0 + 2 * MIN) == 0 and len(forum.posts) == 2)
+
+    store.record({'anthropic': [*OLD, entry('claude-opus-5-6')]}, T0 + 2 * MIN)
+    await cog.update_posts(T0 + 2 * MIN)
+    opus, gpt = (p.thread for p in forum.posts)
+    check('edited in its own post', [m for m, _ in opus.edited] == [opus.id] and gpt.edited == [], opus.edited)
+    check('with the new source', 'Anthropic API' in opus.edited[0][1].description)
+
+
+async def test_a_deleted_forum_post_is_let_go(tmp_path, store):
+    forum = Forum(55)
+    cog = make_cog(tmp_path, store, [guild(1, forum)])
+    subscribe(cog, 1, 55)
+    store.record({'openrouter': OLD, 'anthropic': OLD}, T0)
+    store.record({'openrouter': [*OLD, OPUS]}, T0 + MIN)
+    await cog.post_pending(T0 + MIN)
+    forum.posts.clear()
+    store.record({'anthropic': [*OLD, entry('claude-opus-5-6')]}, T0 + 2 * MIN)
+    check('there is something to edit', len(store.outdated_posts(T0 + 2 * MIN)) == 1)
+    await cog.update_posts(T0 + 2 * MIN)
+    check('not looked for on every scan', store.outdated_posts(T0 + 2 * MIN) == [] and forum.posts == [])
+
+
+async def test_a_post_without_the_tag_the_forum_requires_waits_for_it(tmp_path, store):
+    forum = Forum(55, 'OpenAI', require_tag=True)
+    cog = make_cog(tmp_path, store, [guild(1, forum)])
+    subscribe(cog, 1, 55)
+    found_one(store, entry('openai/gpt-7', 'openai'))
+    await cog.post_pending(T0 + MIN)
+    check('the others are posted', [p.name for p in forum.posts] == ['OpenAI: gpt-7'], forum.posts)
+    check('and it is not lost', 'anthropic/claudeopus56' in pending_ids(store, T0 + MIN), pending_ids(store, T0 + MIN))
+    forum._available_tags = Forum(55, 'Texto')._available_tags
+    await cog.post_pending(T0 + 2 * MIN)
+    check('posted once there is a tag', [p.name for p in forum.posts[1:]] == ['Anthropic: Claude Opus 5.6'], forum.posts)
+    check('settled', store.pending(T0 + 2 * MIN) == [])
+
+
+@pytest.mark.parametrize('error, kept', [
+    (http_error(discord.HTTPException, 400, 160006), True),  # too many active threads
+    (http_error(discord.Forbidden, 403), True),
+    (http_error(discord.HTTPException, 400, 50035), False),  # invalid
+])
+async def test_what_a_forum_refuses(tmp_path, store, error, kept):
+    forum = Forum(55)
+    forum.fail = error
+    cog = make_cog(tmp_path, store, [guild(1, forum)])
+    subscribe(cog, 1, 55)
+    found_one(store)
+    await cog.post_pending(T0 + MIN)
+    check('retried only if it can work later', bool(store.pending(T0 + MIN)) == kept)
+
+
+def test_post_titles():
+    check('plain text, not markdown', mw.post_title([model(name='gpt_7*x')]) == 'Anthropic: gpt_7*x', mw.post_title([model(name='gpt_7*x')]))
+    check('several', mw.post_title([model(name='Opus'), model(name='Sonnet')]) == 'Anthropic: Opus, Sonnet')
+    many = mw.post_title([model(name=f'Claude Model {i}') for i in range(8)])
+    check('says how many are left', len(many) <= 100 and many.endswith('Claude Model 4 e mais 3'), many)
+    for models in ([model(name='N' * 300)], [model(name='N' * 300), model(name='x')], [model(name='N' * 80), model(name='M' * 80)]):
+        title = mw.post_title(models)
+        check('always fits', len(title) <= 100 and title.endswith('e mais 1') == (len(models) > 1), title)
+    maybe = mw.post_title([model('/gpt9', lab='openai', name='gpt-9')])
+    check('unconfirmed is marked', maybe == '❔ OpenAI: gpt-9', maybe)
+
+
+def test_post_tags():
+    def tags(forum, *models):
+        return [t.name for t in mw.post_tags(forum, list(models), NS())]
+
+    check('symbols and case do not matter', tags(Forum(55, '🧠 anthropic', 'TEXTO'), model()) == ['🧠 anthropic', 'TEXTO'])
+    for name in ('Alibaba', 'Qwen', 'Alibaba (Qwen)'):
+        check(name, tags(Forum(55, name), model(lab='qwen')) == [name])
+    check('accents', tags(Forum(55, 'audio'), model(kind='audio')) == ['audio'])
+    check('an emoji alone names nothing', tags(Forum(55, '🔥'), model(lab='qwen')) == [])
+    check('unconfirmed', tags(Forum(55, 'Não confirmado'), model('/x')) == ['Não confirmado'])
+    check('confirmed', tags(Forum(55, 'Não confirmado'), model()) == [])
+    check('moderated tags only for who can use them',
+          (tags(Forum(55, 'mod:Texto'), model()), tags(Forum(55, 'mod:Texto', moderator=True), model())) == ([], ['Texto']))
+    kinds = ('Texto', 'Tempo real', 'Imagem', 'Vídeo', 'Áudio', 'Embedding')
+    batch = [model(kind=k) for k in ('text', 'realtime', 'image', 'video', 'audio', 'embedding')]
+    check('at most 5', len(tags(Forum(55, 'Anthropic', *kinds), *batch)) == 5)
+
+
+async def test_status_of_a_forum(tmp_path, store):
+    async def destination(forum, mode='major'):
+        server = guild(1, forum)
+        cog = make_cog(tmp_path, store, [server])
+        subscribe(cog, 1, 55, mode)
+        return await cog._destination(server)
+
+    check('ready', await destination(Forum(55)) == 'Um post por aviso em <#55>, filtro `major`.', await destination(Forum(55)))
+    warning = await destination(Forum(55, 'Anthropic', require_tag=True))
+    check('a required tag some alerts lack', 'exige uma tag' in warning and '`Texto`, `Tempo real`)' in warning, warning)
+    check('kinds cover it', 'Um post' in await destination(Forum(55, 'Texto', 'Tempo real', require_tag=True)))
+    labs = [mw.lab_label(lab) for lab in mw.MAJOR_LABS]
+    check('so do the labs', 'Um post' in await destination(Forum(55, *labs, require_tag=True)))
+    check('but not with any lab', 'exige uma tag' in await destination(Forum(55, *labs, 'Outros', require_tag=True), 'all'))
 
 
 # --- /modelos -----------------------------------------------------------------
