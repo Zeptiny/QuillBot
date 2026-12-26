@@ -103,7 +103,7 @@ Off by default. Set `VOICE_ENABLED=true`, `VOICE_API_KEY` and `VOICE_REALTIME_UR
 
 ### Optional — Model alerts
 
-Posts new AI models in a channel. Works without any key; each server turns it on with `/config servidor` → **Canal de alertas de modelos**. Keys for the labs' own APIs (`MODEL_WATCH_OPENAI_KEY`, `MODEL_WATCH_ANTHROPIC_KEY`, `MODEL_WATCH_GEMINI_KEY`…) and the Vertex AI setup are in [docs/model-alerts.md](docs/model-alerts.md).
+Posts new AI models in a channel or forum. Works without any key; each server turns it on with `/config servidor` → **Canal de alertas de modelos**. Keys for the labs' own APIs (`MODEL_WATCH_OPENAI_KEY`, `MODEL_WATCH_ANTHROPIC_KEY`, `MODEL_WATCH_GEMINI_KEY`…) and the Vertex AI setup are in [docs/model-alerts.md](docs/model-alerts.md).
 
 ### Optional — RAG / Docs
 

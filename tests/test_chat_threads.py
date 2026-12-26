@@ -12,7 +12,7 @@ from core.turn import TurnContext
 import core.runner as runner_mod
 
 from chat_fakes import (
-    ASKER, BOT_ID, OTHER, Guild, Message, TextChannel, Thread, make_engine, make_services, reply_to, seed,
+    ASKER, BOT_ID, OTHER, Forum, Guild, Message, TextChannel, Thread, make_engine, make_services, reply_to, seed,
 )
 from helpers import as_stream, check
 
@@ -360,6 +360,17 @@ async def test_other_threads_still_need_a_mention(tmp_path, monkeypatch):
         await engine.handle_message(Message(82, Thread(guild, tid=700), '', mtype=discord.MessageType.pins_add)),
     ]
     check('nothing answered', engine.turns == [] and claimed == [False, False, False], (engine.turns, claimed))
+
+
+async def test_forum_posts_of_the_bot_need_a_mention_too(tmp_path, monkeypatch):
+    engine = make_engine(tmp_path, monkeypatch)
+    guild = Guild()
+    post = Thread(guild, tid=700, parent_id=Forum(guild).id)
+    check('people discuss the alert among themselves',
+          await engine.handle_message(Message(80, post, 'achei caro')) is False and engine.turns == [], engine.turns)
+    msg = Message(81, post, f'<@{BOT_ID}> vale a pena?')
+    await engine.handle_message(msg)
+    check('called, it answers in the post', len(engine.turns) == 1 and len(msg.replies) == 1 and msg.opened == [], engine.turns)
 
 
 # --- The open_thread tool (through the real runner) ---------------------------

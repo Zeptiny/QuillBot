@@ -15,6 +15,8 @@ involved: a model is new when an API starts listing it.
   If a catalog or its lab lists it later, it gets a normal alert.
 - Nothing is read until a server sets ``model_alerts_channel`` with
   ``/config servidor``; ``model_alerts`` says which models it wants.
+- When that channel is a forum, each alert is a post of its own, with the
+  forum's tags that name its lab or kind.
 - What is left to post or edit is in the database, so a restart, an outage or
   a missing permission delays an alert instead of losing it.
 
@@ -29,6 +31,7 @@ import logging
 import os
 import re
 import sqlite3
+import unicodedata
 from collections.abc import Iterable
 from typing import Any
 
@@ -79,6 +82,11 @@ _EDIT_FOR = datetime.timedelta(days=7)  # how long new sources are added to a po
 # Discord allows 6000 characters per embed: 8 models of up to 700 leave room for the title.
 _MODELS_PER_MESSAGE = 8
 _FIELD_NAME, _FIELD_VALUE = 100, 600
+_POST_TITLE = 100  # Discord's limit for a forum post's title
+_POST_TAGS = 5  # and for its tags
+_POST_ARCHIVE_MINUTES = 10080  # an archived post can't be edited: the longest there is, same as _EDIT_FOR
+# Discord refuses these with a 400 too, but the server can fix them: a tag is required, too many active threads.
+_FIXABLE_CODES = frozenset({40067, 160006})
 
 _MAJOR_KINDS = {
     'major': frozenset({'text', 'realtime'}),
@@ -462,12 +470,16 @@ def _usd(value: float) -> str:
     return 'US$ ' + text.removesuffix('.00').replace('.', ',')
 
 
-def display_name(model: dict) -> str:
-    """The model's name, or its ID when no source gives one; safe to put in a message."""
-    name = model['name'] or (
+def _plain_name(model: dict) -> str:
+    """The model's name, or its ID when no source gives one."""
+    return model['name'] or (
         model['listings'][0]['model_id'] if model.get('listings') else model['key']
     ).rsplit('/', 1)[-1]
-    return discord.utils.escape_markdown(name)[:_FIELD_NAME]
+
+
+def display_name(model: dict) -> str:
+    """:func:`_plain_name`, safe to put in a message."""
+    return discord.utils.escape_markdown(_plain_name(model))[:_FIELD_NAME]
 
 
 def _source_link(listing: dict) -> str:
@@ -533,6 +545,51 @@ def build_embed(models: list[dict]) -> discord.Embed:
     for model in models:
         embed.add_field(name=display_name(model), value=describe(model, _FIELD_VALUE), inline=False)
     return embed
+
+
+def post_title(models: list[dict]) -> str:
+    """The title of the forum post for one message's models: as many names as fit, then how many are left."""
+    # Titles don't render markdown, so the names go unescaped.
+    title = f'{"❔ " if is_unconfirmed(models[0]) else ""}{lab_label(models[0]["lab"])}: {_plain_name(models[0])}'
+    for i, model in enumerate(models[1:], start=1):
+        longer = f'{title}, {_plain_name(model)}'
+        left = len(models) - i - 1
+        if len(longer) + (len(f' e mais {left}') if left else 0) > _POST_TITLE:
+            more = f' e mais {len(models) - i}'
+            return title[:_POST_TITLE - len(more)] + more
+        title = longer
+    return title[:_POST_TITLE]
+
+
+def _fold(text: str) -> str:
+    """*text* without case, accents, spaces or symbols, to compare tag names."""
+    return ''.join(c for c in unicodedata.normalize('NFKD', text).casefold() if c.isalnum())
+
+
+def post_tags(forum: discord.ForumChannel, models: list[dict], me: Any) -> list[discord.ForumTag]:
+    """The forum's tags that name what *models* are: unconfirmed, their lab, their kinds.
+
+    Only tags the server already has: creating them needs Manage Channels, and which ones
+    it wants is its choice.
+    """
+    lab = models[0]['lab']
+    label = lab_label(lab)
+    names = ['Não confirmado'] if is_unconfirmed(models[0]) else []
+    names += [label, lab, *re.split(r'[()]', label)]  # "Alibaba (Qwen)" is also Alibaba, and Qwen
+    names += [KINDS.get(m['kind'], KINDS['other']) for m in models]
+    all_tags = forum.permissions_for(me).manage_threads  # moderated tags need it
+    usable = {_fold(t.name): t for t in forum.available_tags if all_tags or not t.moderated}
+    usable.pop('', None)  # a tag that is only an emoji
+    return list(dict.fromkeys(usable[n] for n in map(_fold, names) if n in usable))[:_POST_TAGS]
+
+
+def _may_lack_tags(forum: discord.ForumChannel, mode: str, me: Any) -> bool:
+    """Whether some alert of *mode* could have none of the forum's tags."""
+    labs = ('?',) if mode == 'all' else MAJOR_LABS  # with `all` a lab can be one nobody made a tag for
+    return any(
+        not post_tags(forum, [{'key': 'lab/model', 'lab': lab, 'kind': kind}], me)
+        for lab in labs for kind in _MAJOR_KINDS.get(mode, KINDS)
+    )
 
 
 def by_message(models: list[dict]) -> list[list[dict]]:
@@ -632,14 +689,28 @@ class ModelWatch(commands.Cog):
 
     @staticmethod
     async def _channel(guild: Any, channel_id: int) -> Any:
-        """The channel or thread to post in, or None if there is none that takes messages."""
+        """The channel, thread or forum to post in, or None if there is none that takes messages."""
         channel = guild.get_channel_or_thread(channel_id)
         if channel is None:
             try:
                 channel = await guild.fetch_channel(channel_id)  # archived threads aren't cached
             except (*_SEND_ERRORS, discord.InvalidData):
                 return None
-        return channel if hasattr(channel, 'send') else None  # a category or a forum has nowhere to post
+        # A category has nowhere to post.
+        return channel if hasattr(channel, 'send') or isinstance(channel, discord.ForumChannel) else None
+
+    @staticmethod
+    async def _send(guild: Any, channel: Any, models: list[dict]) -> tuple[int, int]:
+        """Post one message about *models*, in a post of its own in a forum; returns its channel and ID."""
+        embed = build_embed(models)
+        if not isinstance(channel, discord.ForumChannel):
+            message = await channel.send(embed=embed, allowed_mentions=_NO_PING)
+            return channel.id, message.id
+        post = await channel.create_thread(
+            name=post_title(models), embed=embed, applied_tags=post_tags(channel, models, guild.me),
+            auto_archive_duration=_POST_ARCHIVE_MINUTES, allowed_mentions=_NO_PING,
+        )
+        return post.thread.id, post.message.id
 
     async def post_pending(self, now: datetime.datetime) -> int:
         """Post the pending models in every server that wants them; returns how many messages went out.
@@ -667,16 +738,19 @@ class ModelWatch(commands.Cog):
                 problem = f'channel {channel_id} not found'
             for models in by_message(wanted) if channel is not None else ():
                 try:
-                    message = await channel.send(embed=build_embed(models), allowed_mentions=_NO_PING)
+                    posted_in, message_id = await self._send(guild, channel, models)
                 except _SEND_ERRORS as e:
-                    if getattr(e, 'status', None) == 400:  # this message is invalid and always will be
+                    refused = getattr(e, 'status', None) == 400
+                    if refused and getattr(e, 'code', None) not in _FIXABLE_CODES:  # invalid, and always will be
                         logger.error('[models] Discord refused the alert for %s: %s', [m['key'] for m in models], e)
                         continue
                     problem = f'{type(e).__name__}: {e}'
+                    if refused:  # only this one: the next may have the tag it lacks
+                        continue
                     break
                 sent += 1
                 await asyncio.to_thread(
-                    self.store.mark_posted, guild_id, channel_id, message.id, [m['key'] for m in models], now,
+                    self.store.mark_posted, guild_id, posted_in, message_id, [m['key'] for m in models], now,
                 )
             retry = retry or bool(problem)
             if problem and problem != self._post_errors.get(guild_id):  # once per change, not once per try
@@ -689,10 +763,10 @@ class ModelWatch(commands.Cog):
     async def update_posts(self, now: datetime.datetime) -> None:
         """Edit the recent alerts about models that more sources list now."""
         for guild_id, channel_id, message_id, models in await asyncio.to_thread(self.store.outdated_posts, now):
-            guild = self.bot.get_guild(guild_id)
-            channel = await self._channel(guild, channel_id) if guild is not None else None
-            if channel is None:
+            if self.bot.get_guild(guild_id) is None:
                 continue
+            # Not fetched first: a deleted forum post has to fail as gone, not as a channel to look for again.
+            channel = self.bot.get_partial_messageable(channel_id, guild_id=guild_id)
             try:
                 await channel.get_partial_message(message_id).edit(embed=build_embed(models))
             except _SEND_ERRORS as e:
@@ -756,10 +830,18 @@ class ModelWatch(commands.Cog):
             return f'⚠️ Não encontro o canal <#{channel_id}>, ou ele não aceita mensagens.'
         perms = channel.permissions_for(guild.me)
         can_send = perms.send_messages_in_threads if isinstance(channel, discord.Thread) else perms.send_messages
+        forum = isinstance(channel, discord.ForumChannel)
         if not (perms.view_channel and can_send and perms.embed_links):
-            return f'⚠️ Não consigo postar em {channel.mention}: preciso de Ver Canal, Enviar Mensagens e Inserir Links.'
+            send = 'Criar Posts (Enviar Mensagens)' if forum else 'Enviar Mensagens'
+            return f'⚠️ Não consigo postar em {channel.mention}: preciso de Ver Canal, {send} e Inserir Links.'
+        if forum and channel.flags.require_tag and _may_lack_tags(channel, mode, guild.me):
+            return (
+                f'⚠️ {channel.mention} exige uma tag em cada post, e alguns avisos ficariam sem nenhuma. Crie tags com os '
+                f'tipos ({", ".join(f"`{KINDS[k]}`" for k in KINDS if k in _MAJOR_KINDS.get(mode, KINDS))}) '
+                'ou desligue essa exigência no fórum.'
+            )
         extra = ' e modelos não confirmados' if self.settings.get(guild.id, None, 'model_alerts_unconfirmed') else ''
-        return f'Avisos em {channel.mention}, filtro `{mode}`{extra}.'
+        return f'{"Um post por aviso" if forum else "Avisos"} em {channel.mention}, filtro `{mode}`{extra}.'
 
 
 async def setup(bot: commands.Bot):

@@ -22,7 +22,7 @@ import re
 from typing import Any
 
 from config import CHANNEL_CONTEXT_MESSAGES, CONVERSATIONS_HISTORY_TURNS
-from core.context import build_full_context_block, fetch_recent_channel_context
+from core.context import build_full_context_block, fetch_own_post, fetch_recent_channel_context
 from core.conversations import (
     apply_cache_control,
     author_info,
@@ -120,6 +120,12 @@ async def _context_blocks(ctx: TurnContext) -> tuple[list[str], list[str]]:
     channel_block = _channel_block(ctx)
     if channel_block:
         blocks.append(channel_block)
+    try:
+        post = await fetch_own_post(ctx.channel, getattr(getattr(ctx.bot, 'user', None), 'id', None))
+        if post:
+            blocks.append(post)
+    except Exception:
+        logger.exception('Failed to read the forum post')
     memory = getattr(ctx.services, 'memory', None)
     if memory is not None and ctx.guild is not None:
         try:
