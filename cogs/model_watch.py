@@ -16,7 +16,9 @@ involved: a model is new when an API starts listing it.
 - Nothing is read until a server sets ``model_alerts_channel`` with
   ``/config servidor``; ``model_alerts`` says which models it wants.
 - When that channel is a forum, each alert is a post of its own, with the
-  forum's tags that name its lab or kind.
+  forum's tags that name its lab or kind. What the bot posts there is pinned.
+- When Artificial Analysis publishes the scores of a model that was announced,
+  they are posted with a chart (``core/model_scores.py``) under its alert.
 - What is left to post or edit is in the database, so a restart, an outage or
   a missing permission delays an alert instead of losing it.
 
@@ -27,12 +29,15 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import io
+import json
 import logging
 import os
 import re
 import sqlite3
 import unicodedata
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from typing import Any
 
 import aiohttp
@@ -47,11 +52,13 @@ from config import (
     MODEL_WATCH_INTERVAL_MINUTES,
     MODEL_WATCH_SOURCES,
 )
+from core.model_scores import best, money, rank, render_chart, rivals
 from core.model_sources import (
     KINDS,
     MAJOR_LABS,
     SOURCES,
     Entry,
+    Score,
     Source,
     SourceError,
     canonical,
@@ -77,7 +84,8 @@ _JUST_OUT = datetime.timedelta(days=3)  # how recent a launch a silent read reco
 # Resellers often list a launch minutes before the catalogs: time for those to confirm it.
 _UNCONFIRMED_WAIT = datetime.timedelta(hours=1)
 _PENDING_FOR = datetime.timedelta(hours=24)  # how long an alert that can't be posted is retried
-_EDIT_FOR = datetime.timedelta(days=7)  # how long new sources are added to a posted alert
+_EDIT_FOR = datetime.timedelta(days=7)  # how long new sources are added to a posted alert, and scores to theirs
+_SCORES_FOR = datetime.timedelta(days=30)  # how long after an alert its models' scores are waited for
 
 # Discord allows 6000 characters per embed: 8 models of up to 700 leave room for the title.
 _MODELS_PER_MESSAGE = 8
@@ -87,6 +95,7 @@ _POST_TAGS = 5  # and for its tags
 _POST_ARCHIVE_MINUTES = 10080  # an archived post can't be edited: the longest there is, same as _EDIT_FOR
 # Discord refuses these with a 400 too, but the server can fix them: a tag is required, too many active threads.
 _FIXABLE_CODES = frozenset({40067, 160006})
+_MISSING_PERMISSIONS = 50013
 
 _MAJOR_KINDS = {
     'major': frozenset({'text', 'realtime'}),
@@ -95,6 +104,7 @@ _MAJOR_KINDS = {
 # What sending can raise: discord.py lets connection errors (OSError covers timeouts) through.
 _SEND_ERRORS = (discord.HTTPException, aiohttp.ClientError, OSError)
 _SAFE_URL_RE = re.compile(r'https://[\w./:@~%-]+')
+_CHART_FILE = 'scores.png'
 
 
 def _now() -> datetime.datetime:
@@ -146,6 +156,34 @@ def _day(iso: str | None) -> datetime.date | None:
     return datetime.date.fromisoformat(iso) if iso else None
 
 
+@dataclass
+class ScorePost:
+    """A message with scores to be sent, or edited because there are more of them."""
+
+    guild_id: int
+    channel_id: int
+    alert_id: int  # the message that announced the models
+    message_id: int | None  # None = not sent yet
+    shown: dict[str, str] = field(default_factory=dict)  # each model → what of its scores this version shows
+
+    @property
+    def in_forum(self) -> bool:
+        return _opens_post(self.channel_id, self.alert_id)
+
+
+def _opens_post(channel_id: int, message_id: int) -> bool:
+    """Whether a message opened a forum post: Discord gives both the same ID."""
+    return channel_id == message_id
+
+
+def _fingerprint(scores: list[Score]) -> str:
+    """Changes when there is something new to show about a model, not with every decimal."""
+    return ' '.join(sorted(
+        f'{s.id}:{s.intelligence:.0f}:{s.cost is not None:d}{s.speed is not None:d}{len(s.areas)}'
+        for s in scores if s.intelligence is not None
+    ))
+
+
 # ---------------------------------------------------------------------------
 # Store
 # ---------------------------------------------------------------------------
@@ -165,6 +203,7 @@ class ModelStore:
         os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
         con = self._connect()
         try:
+            had_pins = con.execute("SELECT 1 FROM sqlite_master WHERE name='pins'").fetchone()
             con.executescript("""
                 CREATE TABLE IF NOT EXISTS sources (
                     source TEXT PRIMARY KEY,
@@ -208,7 +247,41 @@ class ModelStore:
                     outdated INTEGER NOT NULL DEFAULT 0,  -- more sources list the model: edit the message
                     PRIMARY KEY (guild_id, key)
                 );
+                -- The last read of Artificial Analysis, one row per configuration of a model.
+                CREATE TABLE IF NOT EXISTS scores (
+                    id TEXT PRIMARY KEY,
+                    key TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    effort TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    intelligence REAL,
+                    cost REAL,
+                    speed REAL,
+                    areas TEXT NOT NULL,
+                    version REAL
+                );
+                -- message_id: 0 when the scores can't be posted. shown: see _fingerprint
+                CREATE TABLE IF NOT EXISTS score_posts (
+                    guild_id INTEGER NOT NULL,
+                    key TEXT NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    posted_at TEXT NOT NULL,
+                    shown TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, key)
+                );
+                -- Messages in forum posts still to be pinned.
+                CREATE TABLE IF NOT EXISTS pins (
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL,
+                    PRIMARY KEY (channel_id, message_id)
+                );
             """)
+            if not had_pins:  # alerts from before the bot pinned them
+                con.execute(
+                    'INSERT INTO pins SELECT DISTINCT guild_id, channel_id, message_id FROM posts '
+                    'WHERE channel_id = message_id'
+                )
             con.commit()
         finally:
             con.close()
@@ -241,9 +314,20 @@ class ModelStore:
                     )
                     continue
                 listed: dict[str, Entry] = {}
+                scores: list[tuple[str, Score]] = []
+                known = {_name(k): k for k in (*models, *found) if not k.startswith('/')}
                 for entry in sorted(result, key=lambda e: len(e.model_id)):  # the shortest ID stands for its variants
-                    if name := canonical(entry.model_id):
-                        listed.setdefault(f'{entry.lab if source.announces(entry) else ""}/{name}', entry)
+                    if not (name := canonical(entry.model_id)):
+                        continue
+                    key = f'{entry.lab if source.announces(entry) else ""}/{name}'
+                    if entry.also and key not in models and key not in found:
+                        # A source with names of its own: the model may be known by another, or its lab may.
+                        names = (f'/{canonical(i)}' for i in (entry.model_id, *entry.also))
+                        key = next((known[n] for n in names if n in known), key)
+                    listed.setdefault(key, entry)
+                    scores += [(key, score) for score in entry.scores]
+                if scores:
+                    self._replace_scores(con, scores)
                 before = {r['key'] for r in con.execute('SELECT key FROM listings WHERE source=?', (source.key,))}
                 new = [key for key in listed if key not in before]
                 silent = self._is_resync(con, source, before, new, now)
@@ -298,6 +382,14 @@ class ModelStore:
             logger.warning('[models] %s lists %d new models at once; recorded without alerts', source.key, len(new))
             return True
         return False
+
+    @staticmethod
+    def _replace_scores(con: sqlite3.Connection, scores: list[tuple[str, Score]]) -> None:
+        con.execute('DELETE FROM scores')
+        con.executemany('INSERT OR REPLACE INTO scores VALUES (?,?,?,?,?,?,?,?,?,?)', [
+            (s.id, key, s.name, s.effort, s.url, s.intelligence, s.cost, s.speed, json.dumps(s.areas), s.version)
+            for key, s in scores
+        ])
 
     def _add(
         self, con: sqlite3.Connection, key: str, entries: list[tuple[Entry, bool]], now: datetime.datetime,
@@ -411,6 +503,8 @@ class ModelStore:
                 'INSERT OR REPLACE INTO posts (guild_id, key, channel_id, message_id, posted_at) VALUES (?,?,?,?,?)',
                 [(guild_id, key, channel_id, message_id, _iso(now)) for key in keys],
             )
+            if _opens_post(channel_id, message_id):
+                self._to_pin(con, guild_id, channel_id, message_id)
             con.commit()
         finally:
             con.close()
@@ -436,6 +530,81 @@ class ModelStore:
         con = self._connect()
         try:
             con.execute('UPDATE posts SET outdated=0 WHERE guild_id=? AND message_id=?', (guild_id, message_id))
+            con.commit()
+        finally:
+            con.close()
+
+    # --- Scores ---
+
+    def scores(self) -> dict[str, list[Score]]:
+        """Every model's configurations in the last read of Artificial Analysis."""
+        con = self._connect()
+        try:
+            found: dict[str, list[Score]] = {}
+            for row in con.execute('SELECT * FROM scores'):
+                fields = dict(row)
+                found.setdefault(fields.pop('key'), []).append(Score(**{**fields, 'areas': json.loads(fields['areas'])}))
+            return found
+        finally:
+            con.close()
+
+    def score_posts(self, scores: dict[str, list[Score]], now: datetime.datetime) -> list[ScorePost]:
+        """The messages with scores to send, one per alert, and the recent ones to edit."""
+        con = self._connect()
+        try:
+            rows = con.execute(
+                'SELECT p.guild_id, p.key, p.channel_id, p.message_id AS alert_id, s.message_id, s.posted_at, s.shown '
+                'FROM posts p LEFT JOIN score_posts s USING (guild_id, key) WHERE p.posted_at >= ? '
+                'ORDER BY p.posted_at, p.message_id, p.key',
+                (_iso(now - _SCORES_FOR),),
+            ).fetchall()
+        finally:
+            con.close()
+        posts: dict[tuple, ScorePost] = {}
+        changed = set()
+        for r in rows:
+            shown = _fingerprint(scores.get(r['key'], []))
+            if not shown or r['message_id'] == 0:
+                continue
+            place = (r['guild_id'], r['channel_id'], r['alert_id'], r['message_id'])
+            posts.setdefault(place, ScorePost(*place)).shown[r['key']] = shown
+            if r['message_id'] is None or (shown != r['shown'] and r['posted_at'] >= _iso(now - _EDIT_FOR)):
+                changed.add(place)
+        return [post for place, post in posts.items() if place in changed]
+
+    def mark_scored(self, post: ScorePost, message_id: int, now: datetime.datetime) -> None:
+        """*post* is up to date in the message *message_id* (0 = it can't be posted)."""
+        con = self._connect()
+        try:
+            con.executemany(
+                'INSERT INTO score_posts (guild_id, key, message_id, posted_at, shown) VALUES (?,?,?,?,?) '
+                'ON CONFLICT (guild_id, key) DO UPDATE SET shown=excluded.shown',
+                [(post.guild_id, key, message_id, _iso(now), shown) for key, shown in post.shown.items()],
+            )
+            if message_id and post.message_id is None and post.in_forum:
+                self._to_pin(con, post.guild_id, post.channel_id, message_id)
+            con.commit()
+        finally:
+            con.close()
+
+    # --- Pins ---
+
+    @staticmethod
+    def _to_pin(con: sqlite3.Connection, guild_id: int, channel_id: int, message_id: int) -> None:
+        con.execute('INSERT OR IGNORE INTO pins VALUES (?,?,?)', (guild_id, channel_id, message_id))
+
+    def pins(self) -> list[tuple[int, int, int]]:
+        """(guild, channel, message) of each message still to be pinned, oldest first."""
+        con = self._connect()
+        try:
+            return [tuple(r) for r in con.execute('SELECT * FROM pins ORDER BY message_id')]
+        finally:
+            con.close()
+
+    def mark_pinned(self, channel_id: int, message_id: int) -> None:
+        con = self._connect()
+        try:
+            con.execute('DELETE FROM pins WHERE channel_id=? AND message_id=?', (channel_id, message_id))
             con.commit()
         finally:
             con.close()
@@ -491,11 +660,14 @@ def describe(model: dict, limit: int) -> str:
     """The body of a model's alert; lines that don't fit in *limit* are left out whole."""
     # The lab's own API first, then the catalogs; resellers go in a line of their own.
     main = sorted(
-        (r for r in model['listings'] if SOURCES[r['source']].labs != frozenset()),
+        (r for r in model['listings'] if SOURCES[r['source']].labs != frozenset() and SOURCES[r['source']].serves),
         key=lambda r: model['lab'] not in (SOURCES[r['source']].labs or ()),
     )
     resellers = [SOURCES[r['source']].label for r in model['listings'] if SOURCES[r['source']].labs == frozenset()]
-    ids = list(dict.fromkeys(r['model_id'].replace('`', '') for r in main or model['listings']))[:3]
+    only_listed = [r for r in model['listings'] if not SOURCES[r['source']].serves]
+    ids = list(dict.fromkeys(  # the IDs of a source that doesn't serve the model work nowhere
+        r['model_id'].replace('`', '') for r in main or model['listings'] if r not in only_listed
+    ))[:3]
 
     facts = [KINDS.get(model['kind'], KINDS['other'])]
     if model['context']:
@@ -512,7 +684,10 @@ def describe(model: dict, limit: int) -> str:
         if model['confirmed']:
             lines.append('✅ Confirmado depois: já está em um catálogo ou na API do laboratório.')
     else:
-        lines.append('Disponível em: ' + ', '.join(_source_link(r) for r in main))
+        if main:
+            lines.append('Disponível em: ' + ', '.join(_source_link(r) for r in main))
+        elif only_listed:
+            lines.append(f'Listado em: {", ".join(map(_source_link, only_listed))}, ainda sem API de laboratório ou catálogo')
         if resellers:
             lines.append('Também em: ' + ', '.join(resellers))
     if model['description']:
@@ -559,6 +734,37 @@ def post_title(models: list[dict]) -> str:
             return title[:_POST_TITLE - len(more)] + more
         title = longer
     return title[:_POST_TITLE]
+
+
+def build_score_embed(scores: dict[str, list[Score]], keys: list[str]) -> discord.Embed:
+    """The scores of the models *keys*, best first; the chart goes in ``scores.png``."""
+    lines = []
+    for key in keys:
+        top = best(scores[key])
+        place, total = rank(scores, key)
+        facts = [f'Intelligence Index **{top.intelligence:.0f}**, {place}º de {total} modelos']
+        if top.cost is not None:
+            facts.append(f'US$ {money(top.cost)} por tarefa')
+        if top.speed is not None:
+            facts.append(f'{top.speed:.0f} tokens/s')
+        name = discord.utils.escape_markdown(top.name)[:_FIELD_NAME]
+        lines.append(f'**[{name}]({top.url})**' if _SAFE_URL_RE.fullmatch(top.url) else f'**{name}**')
+        lines.append(' · '.join(facts))
+        efforts = sorted((s for s in scores[key] if s.intelligence is not None), key=lambda s: -s.intelligence)
+        if len(efforts) > 1:
+            lines.append('Por esforço de raciocínio: ' + ' · '.join(
+                f'{discord.utils.escape_markdown(s.effort or "padrão")} {s.intelligence:.0f}' for s in efforts[:8]
+            ))
+    top = best(scores[keys[0]])
+    title = top.name if len(keys) == 1 else f'{len(keys)} modelos'
+    embed = discord.Embed(
+        title=f'📊 Artificial Analysis: {discord.utils.escape_markdown(title)}'[:256],
+        description='\n'.join(lines)[:4096], color=discord.Color.blurple(),
+    )
+    embed.set_image(url=f'attachment://{_CHART_FILE}')
+    version = f' · Intelligence Index v{top.version:g}' if top.version else ''
+    embed.set_footer(text=f'Fonte: Artificial Analysis (artificialanalysis.ai){version}')  # its terms ask for the credit
+    return embed
 
 
 def _fold(text: str) -> str:
@@ -621,6 +827,9 @@ class ModelWatch(commands.Cog):
         self.session: aiohttp.ClientSession | None = None
         self._errors: dict[str, str] = {}  # last error per source
         self._post_errors: dict[int, str] = {}  # last error per server
+        self._score_errors: dict[int, str] = {}  # the same, for the scores
+        self._pin_errors: set[int] = set()  # servers where the bot may not pin
+        self._read_at: dict[str, datetime.datetime] = {}  # last try, for sources with a limit
         self._task: asyncio.Task | None = None
 
     async def cog_load(self) -> None:
@@ -661,11 +870,17 @@ class ModelWatch(commands.Cog):
 
     async def scan(self, now: datetime.datetime) -> None:
         """Read every source, post what is new and complete the alerts already posted."""
-        ready = [s for s in self.sources if s.ready]
+        ready = [
+            s for s in self.sources
+            if s.ready and (s.key not in self._read_at or now - self._read_at[s.key] >= s.every)
+        ]
+        self._read_at.update({s.key: now for s in ready if s.every})
         results = dict(zip([s.key for s in ready], await asyncio.gather(*(self._read(s) for s in ready))))
         await asyncio.to_thread(self.store.record, results, now)
         await self.post_pending(now)
         await self.update_posts(now)
+        await self.post_scores(now)
+        await self.pin_posts()
 
     async def _read(self, source: Source) -> list[Entry] | str:
         """The source's models, or why it couldn't be read: one bad source never stops the others."""
@@ -775,6 +990,62 @@ class ModelWatch(commands.Cog):
                 logger.info('[models] alert %s can no longer be updated: %s', message_id, e)
             await asyncio.to_thread(self.store.mark_updated, guild_id, message_id)
 
+    async def post_scores(self, now: datetime.datetime) -> None:
+        """Post the scores of the models each server was told about, and add those that came later."""
+        scores = await asyncio.to_thread(self.store.scores)
+        subscribed = {guild_id for guild_id, _, _ in self.subscribers()}
+        errors: dict[int, str] = {}
+        for post in await asyncio.to_thread(self.store.score_posts, scores, now) if scores else ():
+            if post.guild_id not in subscribed or post.guild_id in errors or self.bot.get_guild(post.guild_id) is None:
+                continue
+            keys = sorted(post.shown, key=lambda k: -best(scores[k]).intelligence)
+            embed = build_score_embed(scores, keys)
+            chart = await asyncio.to_thread(render_chart, [best(scores[k]) for k in keys], rivals(scores, keys))
+            file = discord.File(io.BytesIO(chart), _CHART_FILE)
+            channel = self.bot.get_partial_messageable(post.channel_id, guild_id=post.guild_id)
+            try:
+                if post.message_id is not None:
+                    await channel.get_partial_message(post.message_id).edit(embed=embed, attachments=[file])
+                    message_id = post.message_id
+                elif post.in_forum:
+                    message_id = (await channel.send(embed=embed, file=file, allowed_mentions=_NO_PING)).id
+                else:
+                    alert = channel.get_partial_message(post.alert_id).to_reference(fail_if_not_exists=False)
+                    message_id = (
+                        await channel.send(embed=embed, file=file, allowed_mentions=_NO_PING, reference=alert)
+                    ).id
+            except _SEND_ERRORS as e:
+                if getattr(e, 'status', None) not in (400, 404):
+                    errors[post.guild_id] = problem = f'{type(e).__name__}: {e}'
+                    if problem != self._score_errors.get(post.guild_id):  # once per change, not once per try
+                        logger.warning('[models] guild %s: could not post scores, will retry: %s', post.guild_id, problem)
+                    continue
+                logger.info('[models] guild %s: the scores of %s can no longer be posted: %s', post.guild_id, keys, e)
+                message_id = post.message_id or 0
+            await asyncio.to_thread(self.store.mark_scored, post, message_id, now)
+        self._score_errors = errors
+
+    async def pin_posts(self) -> None:
+        """Pin what the bot posted in forums, once it may."""
+        refused = set()
+        for guild_id, channel_id, message_id in await asyncio.to_thread(self.store.pins):
+            if guild_id in refused or self.bot.get_guild(guild_id) is None:
+                continue
+            channel = self.bot.get_partial_messageable(channel_id, guild_id=guild_id)
+            try:
+                await channel.get_partial_message(message_id).pin()
+            except _SEND_ERRORS as e:
+                if getattr(e, 'code', None) == _MISSING_PERMISSIONS:  # the same for the others: next scan tries again
+                    refused.add(guild_id)
+                    if guild_id not in self._pin_errors:
+                        logger.warning('[models] guild %s: could not pin, will retry: %s', guild_id, e)
+                    continue
+                if getattr(e, 'status', None) not in (400, 404):
+                    continue
+                logger.info('[models] message %s can no longer be pinned: %s', message_id, e)
+            await asyncio.to_thread(self.store.mark_pinned, channel_id, message_id)
+        self._pin_errors = refused
+
     # --- /modelos ---
 
     @app_commands.command(name='modelos', description='Alertas de modelos de IA: fontes, canal e últimos modelos encontrados')
@@ -841,7 +1112,17 @@ class ModelWatch(commands.Cog):
                 'ou desligue essa exigência no fórum.'
             )
         extra = ' e modelos não confirmados' if self.settings.get(guild.id, None, 'model_alerts_unconfirmed') else ''
-        return f'{"Um post por aviso" if forum else "Avisos"} em {channel.mention}, filtro `{mode}`{extra}.'
+        text = f'{"Um post por aviso" if forum else "Avisos"} em {channel.mention}, filtro `{mode}`{extra}.'
+        # Neither stops the alerts.
+        if any(s.key == 'artificial_analysis' and s.ready for s in self.sources):
+            missing = [] if perms.attach_files else ['Anexar Arquivos']
+            if forum and not perms.send_messages_in_threads:
+                missing.append('Enviar Mensagens em Tópicos')
+            if missing:
+                text += f'\n⚠️ Sem {" e ".join(missing)} não consigo postar as pontuações do Artificial Analysis.'
+        if forum and not perms.pin_messages:
+            text += '\n⚠️ Sem Fixar Mensagens não consigo fixar os avisos nos posts.'
+        return text
 
 
 async def setup(bot: commands.Bot):

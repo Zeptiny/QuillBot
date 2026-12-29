@@ -8,7 +8,7 @@ import discord
 import pytest
 
 from cogs import model_watch as mw
-from core.model_sources import SOURCES, Entry, SourceError
+from core.model_sources import SOURCES, Entry, Score, SourceError
 from core.settings import SettingsStore
 
 from helpers import check
@@ -305,32 +305,41 @@ def http_error(kind, status, code=0):
 
 class Channel:
     def __init__(self, cid, fail=None):
-        self.id, self.fail, self.sent, self.edited = cid, fail, [], []
+        self.id, self.fail, self.sent, self.edited, self.pinned = cid, fail, [], [], []
+        self.files, self.replies, self.pin_fail = [], [], None
         self.mention = f'<#{cid}>'
 
-    async def send(self, *, embed, allowed_mentions):
+    async def send(self, *, embed, allowed_mentions, file=None, reference=None):
         if self.fail:
             raise self.fail
         check('pings nobody', allowed_mentions.everyone is False and allowed_mentions.roles is False)
         self.sent.append(embed)
+        self.files.append(file and file.fp.read())
+        self.replies.append(reference)
         return NS(id=1000 + len(self.sent))
 
     def get_partial_message(self, message_id):
-        async def edit(*, embed):
+        async def edit(*, embed, attachments=()):
             if self.fail:
                 raise self.fail
             self.edited.append((message_id, embed))
-        return NS(edit=edit)
+
+        async def pin():
+            if self.fail or self.pin_fail:
+                raise self.fail or self.pin_fail
+            self.pinned.append(message_id)
+        return NS(edit=edit, pin=pin, to_reference=lambda fail_if_not_exists: message_id)
 
     def permissions_for(self, member):
-        return NS(view_channel=True, send_messages=True, embed_links=self.id != 66, send_messages_in_threads=True)
+        return NS(view_channel=True, send_messages=True, embed_links=self.id != 66, send_messages_in_threads=True, attach_files=self.id != 57)
 
 
 class Forum(discord.ForumChannel):
     """A forum that passes isinstance checks without a gateway; each post is a :class:`Channel`."""
 
-    def __init__(self, cid, *tags, require_tag=False, moderator=False):
+    def __init__(self, cid, *tags, require_tag=False, moderator=False, **perms):
         self.id, self.moderator, self.posts, self.fail = cid, moderator, [], None
+        self.perms = {'pin_messages': True, 'attach_files': True, 'send_messages_in_threads': True, **perms}
         self._available_tags = {}
         for i, name in enumerate(tags, start=1):
             tag = discord.ForumTag(name=name.removeprefix('mod:'), moderated=name.startswith('mod:'))
@@ -339,7 +348,7 @@ class Forum(discord.ForumChannel):
         self._flags = discord.ChannelFlags(require_tag=require_tag).value
 
     def permissions_for(self, member):
-        return discord.Permissions(view_channel=True, send_messages=True, embed_links=True, manage_threads=self.moderator)
+        return discord.Permissions(view_channel=True, send_messages=True, embed_links=True, manage_threads=self.moderator, **self.perms)
 
     async def create_thread(self, *, name, embed, applied_tags, auto_archive_duration, allowed_mentions):
         if self.fail:
@@ -373,6 +382,7 @@ def make_cog(tmp_path, store, guilds, **modes):
         get_partial_messageable=lambda cid, guild_id: messageable(guilds, cid),
     )
     cog.settings, cog.store, cog._errors, cog._post_errors, cog.session = settings, store, {}, {}, None
+    cog._score_errors, cog._pin_errors, cog._read_at = {}, set(), {}
     cog.sources = [SOURCES['openrouter'], SOURCES['openai']]
     return cog
 
@@ -659,6 +669,186 @@ async def test_status_of_a_forum(tmp_path, store):
     labs = [mw.lab_label(lab) for lab in mw.MAJOR_LABS]
     check('so do the labs', 'Um post' in await destination(Forum(55, *labs, require_tag=True)))
     check('but not with any lab', 'exige uma tag' in await destination(Forum(55, *labs, 'Outros', require_tag=True), 'all'))
+
+
+# --- Artificial Analysis and pins -----------------------------------------------
+
+def score(name, effort='', intelligence=60.0, **over):
+    return Score(**{
+        'id': f'{name} {effort}', 'name': name, 'effort': effort, 'url': 'https://artificialanalysis.ai/models/x',
+        'intelligence': intelligence, 'cost': 1.62, 'speed': 118.0, 'areas': {'legal': 40.0}, 'version': 5.1, **over,
+    })
+
+
+def scored(name, lab, *scores, **over):
+    """A model as Artificial Analysis lists it."""
+    model_id = name.replace(' ', '-')
+    return Entry(
+        f'{lab}/{model_id}', lab, name, guessed=True, url='https://artificialanalysis.ai/models/x',
+        also=(model_id.lower(), f'{model_id}-it'), scores=scores, **over,
+    )
+
+
+GPT = scored('GPT-6.3', 'openai', score('GPT-6.3', intelligence=61.0))
+OPUS_NEW = scored('Claude Opus 5.6', 'anthropic', score('Claude Opus 5.6', intelligence=None))
+OPUS_HIGH = scored('Claude Opus 5.6', 'anthropic', score('Claude Opus 5.6', 'high', 62.4))
+OPUS_ALL = scored(
+    'Claude Opus 5.6', 'anthropic', score('Claude Opus 5.6', 'high', 62.4), score('Claude Opus 5.6', 'max', 65.0),
+)
+
+
+def test_artificial_analysis_can_announce_a_model_first(store):
+    store.record({'openrouter': OLD, 'artificial_analysis': [GPT]}, T0)
+    store.record({'artificial_analysis': [GPT, OPUS_NEW]}, T0 + MIN)
+    models = store.pending(T0 + MIN)
+    check('new', [m['key'] for m in models] == ['anthropic/claudeopus56'], models)
+    text = mw.describe(models[0], 2000)
+    check('listed there, available nowhere', 'Listado em: [Artificial Analysis](' in text and 'Disponível' not in text, text)
+    check('its name is no API ID', '`' not in text, text)
+    store.finish([models[0]['key']])
+    store.record({'openrouter': [*OLD, OPUS]}, T0 + 2 * MIN)
+    check('one alert', store.pending(T0 + 2 * MIN) == [])
+    text = mw.describe(store.status(1)[1][0], 2000)
+    check('then available', 'Disponível em: [OpenRouter]' in text and 'Artificial' not in text and '`anthropic/' in text, text)
+
+
+def test_artificial_analysis_names_are_matched_to_known_models(store):
+    gemma, inkling = entry('google/gemma-4-31b-it', 'google'), entry('thinkingmachines/inkling', 'thinkingmachines')
+    store.record({'openrouter': [*OLD, gemma, inkling], 'artificial_analysis': [GPT]}, T0)
+    store.record({'artificial_analysis': [
+        GPT, scored('Gemma 4 31B', 'google', score('Gemma 4 31B')), scored('Inkling', 'tml', score('Inkling')),
+    ]}, T0 + MIN)
+    check('neither is new', store.pending(T0 + MIN) == [])
+    check('scores go to the known model', store.scores().keys() == {'openai/gpt63', 'google/gemma431bit', 'thinkingmachines/inkling'},
+          store.scores())
+
+
+async def test_scores_follow_the_alert_in_its_forum_post(tmp_path, store):
+    forum = Forum(55)
+    cog = make_cog(tmp_path, store, [guild(1, forum)])
+    subscribe(cog, 1, 55)
+    store.record({'openrouter': OLD, 'artificial_analysis': [GPT]}, T0)
+    store.record({'openrouter': [*OLD, OPUS], 'artificial_analysis': [GPT, OPUS_NEW]}, T0 + MIN)
+    await cog.post_pending(T0 + MIN)
+    await cog.post_scores(T0 + MIN)
+    await cog.pin_posts()
+    post = forum.posts[0].thread
+    check('listed without scores: nothing to say', post.sent == [])
+    check('the alert is pinned', post.pinned == [post.id])
+
+    store.record({'artificial_analysis': [GPT, OPUS_HIGH]}, T0 + DAY)
+    await cog.post_scores(T0 + DAY)
+    await cog.post_scores(T0 + DAY + MIN)
+    await cog.pin_posts()
+    check('posted once, in the same post', len(post.sent) == 1 and len(forum.posts) == 1)
+    embed = post.sent[0]
+    for part in ('Index **62**, 1º de 2 modelos', 'US$ 1,62 por tarefa', '118 tokens/s'):
+        check(part, part in embed.description, embed.description)
+    check('credits the source', 'artificialanalysis.ai' in embed.footer.text and 'v5.1' in embed.footer.text, embed.footer.text)
+    check('with the chart', post.files[0].startswith(b'\x89PNG') and embed.image.url == 'attachment://scores.png')
+    check('pinned too, and nothing twice', post.pinned == [post.id, 1001], post.pinned)
+
+    store.record({'artificial_analysis': [GPT, OPUS_ALL]}, T0 + 2 * DAY)
+    await cog.post_scores(T0 + 2 * DAY)
+    check('another effort is an edit', len(post.sent) == 1 and [m for m, _ in post.edited] == [1001], post.edited)
+    check('which lists both', 'max 65 · high 62' in post.edited[0][1].description, post.edited[0][1].description)
+    store.record({'artificial_analysis': [GPT, OPUS_HIGH]}, T0 + 9 * DAY)
+    await cog.post_scores(T0 + 9 * DAY)
+    check('only for a week', len(post.edited) == 1)
+
+
+async def test_scores_go_only_where_the_model_was_announced(tmp_path, store):
+    a, b, c = Channel(55), Channel(56), Channel(57)
+    cog = make_cog(tmp_path, store, [guild(1, a), guild(2, b), guild(3, c)])
+    subscribe(cog, 1, 55)
+    subscribe(cog, 3, 57)
+    found_one(store)
+    await cog.post_pending(T0 + MIN)
+    subscribe(cog, 2, 56)
+    subscribe(cog, 3, 57, 'off')
+    store.record({'artificial_analysis': [GPT, OPUS_HIGH]}, T0 + DAY)
+    a.fail = http_error(discord.Forbidden, 403, 50013)
+    await cog.post_scores(T0 + DAY)
+    a.fail = None
+    await cog.post_scores(T0 + DAY + MIN)
+    check('after a refusal, as a reply to the alert', len(a.sent) == 2 and a.replies == [None, 1001], a.replies)
+    check('not to who joined later or left', b.sent == [] and len(c.sent) == 1)
+    check('nothing is pinned outside forums', store.pins() == [])
+
+
+async def test_scores_are_not_waited_for_or_retried_forever(tmp_path, store):
+    channel = Channel(55)
+    cog = make_cog(tmp_path, store, [guild(1, channel)])
+    subscribe(cog, 1, 55)
+    found_one(store)
+    await cog.post_pending(T0 + MIN)
+    store.record({'artificial_analysis': [GPT, OPUS_HIGH]}, T0 + DAY)
+    check('late', store.score_posts(store.scores(), T0 + 40 * DAY) == [])
+    channel.fail = http_error(discord.NotFound, 404)
+    await cog.post_scores(T0 + DAY)
+    check('gone', store.score_posts(store.scores(), T0 + DAY + MIN) == [])
+
+
+async def test_pins_wait_for_the_permission(tmp_path, store):
+    forum = Forum(55)
+    cog = make_cog(tmp_path, store, [guild(1, forum)])
+    subscribe(cog, 1, 55)
+    found_one(store, entry('openai/gpt-7', 'openai'))
+    await cog.post_pending(T0 + MIN)
+    first, second = (p.thread for p in forum.posts)
+    first.pin_fail = http_error(discord.Forbidden, 403, 50013)
+    await cog.pin_posts()
+    check('one refusal is enough to know', second.pinned == [] and len(store.pins()) == 2)
+    first.pin_fail = None
+    await cog.pin_posts()
+    check('both, later', (first.pinned, second.pinned) == ([first.id], [second.id]) and store.pins() == [])
+
+    store.mark_posted(1, 5599, 5599, ['openai/gpt63'], T0 + MIN)
+    await cog.pin_posts()
+    check('a deleted post is let go', store.pins() == [])
+
+
+def test_alerts_from_before_the_pins_are_pinned(store):
+    store.mark_posted(1, 5501, 5501, ['anthropic/a', 'anthropic/b'], T0)
+    store.mark_posted(2, 77, 1001, ['anthropic/a'], T0)
+    con = store._connect()
+    con.executescript('DROP TABLE pins; DROP TABLE scores; DROP TABLE score_posts;')
+    con.close()
+    store.ensure()
+    check('those in a forum', store.pins() == [(1, 5501, 5501)], store.pins())
+    store.mark_pinned(5501, 5501)
+    store.ensure()
+    check('only at the upgrade', store.pins() == [])
+
+
+async def test_a_source_with_a_quota_is_read_less_often(tmp_path, store):
+    cog = make_cog(tmp_path, store, [])
+    reads = []
+
+    async def fetch(session):
+        reads.append(1)
+        raise SourceError('HTTP 429')
+    cog.sources = [mw.Source('artificial_analysis', 'AA', fetch, None, every=datetime.timedelta(hours=1))]
+    for i in range(12):  # every 10 minutes, 0 to 110
+        await cog.scan(T0 + i * MIN)
+    check('once an hour, failures included', len(reads) == 2, reads)
+    check('its error stays visible', store.status(1)[0]['artificial_analysis']['error'] == 'HTTP 429')
+
+
+async def test_status_warns_about_scores_and_pins(tmp_path, store):
+    async def destination(forum, *sources):
+        server = guild(1, forum)
+        cog = make_cog(tmp_path, store, [server])
+        cog.sources = list(sources)
+        subscribe(cog, 1, 55)
+        return await cog._destination(server)
+
+    aa = mw.Source('artificial_analysis', 'AA', None, None)
+    check('all set', '⚠️' not in await destination(Forum(55), aa))
+    check('pins', 'Fixar Mensagens' in await destination(Forum(55, pin_messages=False)))
+    text = await destination(Forum(55, attach_files=False, send_messages_in_threads=False), aa)
+    check('scores', 'Sem Anexar Arquivos e Enviar Mensagens em Tópicos' in text, text)
+    check('only if they are on', '⚠️' not in await destination(Forum(55, attach_files=False)))
 
 
 # --- /modelos -----------------------------------------------------------------

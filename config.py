@@ -361,6 +361,7 @@ MODEL_WATCH_KEYS: Final[dict[str, str]] = {
     name: os.getenv(f'MODEL_WATCH_{name.upper()}_KEY', '').strip()
     for name in (
         'openai', 'anthropic', 'gemini', 'xai', 'mistral', 'deepseek', 'qwen', 'zai', 'moonshot', 'bedrock',
+        'artificial_analysis',
     )
 }
 # Model Studio keys belong to a region; this is the international (Singapore) one.

@@ -103,7 +103,7 @@ Off by default. Set `VOICE_ENABLED=true`, `VOICE_API_KEY` and `VOICE_REALTIME_UR
 
 ### Optional — Model alerts
 
-Posts new AI models in a channel or forum. Works without any key; each server turns it on with `/config servidor` → **Canal de alertas de modelos**. Keys for the labs' own APIs (`MODEL_WATCH_OPENAI_KEY`, `MODEL_WATCH_ANTHROPIC_KEY`, `MODEL_WATCH_GEMINI_KEY`…) and the Vertex AI setup are in [docs/model-alerts.md](docs/model-alerts.md).
+Posts new AI models in a channel or forum. Works without any key; each server turns it on with `/config servidor` → **Canal de alertas de modelos**. Keys for the labs' own APIs (`MODEL_WATCH_OPENAI_KEY`, `MODEL_WATCH_ANTHROPIC_KEY`, `MODEL_WATCH_GEMINI_KEY`…) the Artificial Analysis one that adds benchmark scores (`MODEL_WATCH_ARTIFICIAL_ANALYSIS_KEY`) and the Vertex AI setup are in [docs/model-alerts.md](docs/model-alerts.md).
 
 ### Optional — RAG / Docs
 
@@ -173,6 +173,7 @@ After adding a source, restart the bot or run `/reindex` (admin-only) to index i
 - **Use Application Commands** — slash commands
 - **Create Public Threads** and **Send Messages in Threads** — move long or off-topic chats into threads (without them the bot answers in the channel)
 - **Connect** and **Speak** — voice calls (`/voz`), only if enabled
+- **Attach Files** and **Pin Messages** — model alerts: the chart of a model's scores, and pinning the bot's messages in a forum
 
 ### Required Intents
 
