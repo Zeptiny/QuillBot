@@ -48,7 +48,7 @@ Built with [discord.py](https://discordpy.readthedocs.io/) + RAG (Retrieval-Augm
 | **Server Tools** | JVM flags, server status checks, docs changelog |
 | **Channel Summaries** | `/resumo` and natural-language "o que perdi?" — map-reduce summaries of a channel or thread over any period, with jump links and permission checks |
 | **Monitors** | Standing triggers (channels, authors, mentions of a user, a content regex) that call the bot on matching messages; it answers like a mention, knows a monitor sent it, and may stay silent. Managed with `/monitor` or by asking the bot |
-| **Model Alerts** | Posts in a channel, or opens a forum post, when a new AI model shows up in the providers' APIs (OpenRouter, OpenAI, Anthropic, AI Studio, Vertex AI and 17 more), one alert per model whatever number of sources list it. Off until a server picks a channel — [guide](docs/model-alerts.md) |
+| **Model Alerts** | Posts in a channel, or opens a forum post, when a new AI model shows up in the providers' APIs (OpenRouter, OpenAI, Anthropic, AI Studio, Vertex AI and 18 more), one alert per model whatever number of sources list it, and its Artificial Analysis scores with a chart when they come out. Off until a server picks a channel — [guide](docs/model-alerts.md) |
 | **Voice Calls** | `/voz entrar`: the bot joins your voice channel and talks in real time (speech-to-speech with Qwen-Audio realtime) — hears everyone in the call, stops when talked over, optionally writes the conversation in the call's chat. Off unless configured, and each server opts in |
 | **Action GIFs** | `/hug`, `/kiss`, `/slap`, `/pat` and 23 more: an anime GIF of you doing it to someone, who can return it with a button. Done to the bot, it answers in character; asked ("dá um abraço no Bruno"), it does them itself. Counts per pair ("Ana já abraçou Bruno 5 vezes") |
 | **Persistent Memory** | The bot remembers: atomic facts about the server and its members, auto-injected into every conversation, with inline LLM writes, pinning, dedupe, full audit history and admin control. Each memory records who said it — a fact about someone told by someone else is shown as a report ("segundo Fulano") |
@@ -357,7 +357,7 @@ Raw message delete/edit events: a deleted question takes its answer with it; an 
 Messages matching a monitor's filters run the bot on them like a mention, and it may choose not to answer — see [`/monitor`](#monitor-subcommand--monitors).
 
 ### 8. Model Alerts (`model_watch`)
-Reads the providers' model lists every `MODEL_WATCH_INTERVAL_MINUTES` and posts new models in each server's `model_alerts_channel` (one post per alert when it is a forum) — see the [guide](docs/model-alerts.md). Reads nothing while no server has a channel set.
+Reads the providers' model lists every `MODEL_WATCH_INTERVAL_MINUTES` and posts new models in each server's `model_alerts_channel` (one post per alert when it is a forum, with the bot's messages pinned) — see the [guide](docs/model-alerts.md). With `MODEL_WATCH_ARTIFICIAL_ANALYSIS_KEY`, it follows up with each model's benchmark scores and a chart. Reads nothing while no server has a channel set.
 
 ### 9. Server History Indexing (`history_rag`)
 Background RAG over the entire Discord server's message history:
@@ -493,6 +493,7 @@ QuillBot/
 │   ├── tavily_tools.py   # Tavily web_search / web_extract
 │   ├── local_inference.py# Single-thread executor for local models
 │   ├── model_sources.py  # Model-list APIs (OpenRouter, OpenAI, Anthropic, Vertex AI…), one key per model across them
+│   ├── model_scores.py   # Artificial Analysis scores: who a model is compared with, and the chart
 │   ├── voice_receive.py  # Voice receive for discord.py: RTP transport decryption, DAVE, opus, ListeningVoiceClient
 │   ├── voice_audio.py    # Resampling (48k↔16k/24k), the per-speaker mixer, the playback buffer/source
 │   ├── voice_call.py     # One live call: audio both ways, who gets an answer, barge-in, transcripts, watchdog
@@ -526,7 +527,7 @@ QuillBot/
     ├── memory.db          # Persistent memory (memories + history)
     ├── settings.db        # /config settings
     ├── persona.db         # Personality sections + history
-    ├── model_watch.db     # Models seen per source, alerts posted
+    ├── model_watch.db     # Models seen per source, scores, alerts posted
     ├── conversations.db   # Conversations (handles, triggers, episode state)
     ├── actions.db         # Action counts per pair, every GIF URL seen and its stored file
     ├── action_gifs/       # Stored GIF files (<sha256>.gif), uploaded when no GIF API answers
@@ -546,13 +547,13 @@ cd QuillBot
 pip install -r requirements.txt
 ```
 
-Voice calls (`/voz`) also need libopus: `apt install libopus0` (the Docker image has it).
+Voice calls (`/voz`) also need libopus: `apt install libopus0`. The model score charts use DejaVu: `apt install fonts-dejavu-core`. The Docker image has both.
 
 ### Discord Bot Setup
 
 1. Create a bot at https://discord.com/developers/applications
 2. Under **Bot → Privileged Gateway Intents** enable **Message Content Intent**
-3. Invite with scopes `bot` + `applications.commands` and permissions: Send Messages, Embed Links, Read Message History, Add Reactions, Use Application Commands (plus Connect and Speak for voice calls)
+3. Invite with scopes `bot` + `applications.commands` and permissions: Send Messages, Embed Links, Read Message History, Add Reactions, Use Application Commands (plus Connect and Speak for voice calls, and Send Messages in Threads, Attach Files and Pin Messages for model alerts with scores in a forum)
 
 ---
 
@@ -751,7 +752,7 @@ cp .env.example .env   # if available, otherwise create .env manually
 | `MODEL_WATCH_INTERVAL_MINUTES` | `10` | Minutes between reads of the sources (minimum 5) |
 | `MODEL_WATCH_SOURCES` | *(all)* | Comma-separated sources to read |
 | `MODEL_WATCH_DB_PATH` | `data/model_watch.db` | SQLite store |
-| `MODEL_WATCH_<SOURCE>_KEY` | — | Key for `OPENAI`, `ANTHROPIC`, `GEMINI`, `XAI`, `MISTRAL`, `DEEPSEEK`, `QWEN`, `ZAI`, `MOONSHOT`, `BEDROCK`; a source without its key is skipped |
+| `MODEL_WATCH_<SOURCE>_KEY` | — | Key for `OPENAI`, `ANTHROPIC`, `GEMINI`, `XAI`, `MISTRAL`, `DEEPSEEK`, `QWEN`, `ZAI`, `MOONSHOT`, `BEDROCK`, `ARTIFICIAL_ANALYSIS` (also posts the scores); a source without its key is skipped |
 | `MODEL_WATCH_QWEN_URL` | international endpoint | Alibaba Model Studio list URL of your key's region |
 | `MODEL_WATCH_BEDROCK_REGION` | `us-east-1` | Region whose Bedrock list is read |
 | `MODEL_WATCH_VERTEX_PROJECT` | — | Google Cloud project for Vertex AI, with `GOOGLE_APPLICATION_CREDENTIALS` |
@@ -898,7 +899,8 @@ ruff check .                   # lint (rules configured in pyproject.toml)
 | `test_voice_call.py` | A call with Discord and the model faked: people (not bots) reach the model, playback, transcripts in order with who spoke, barge-in (and its setting), a new answer cutting the last, the silence tool, wake words (held, released, dropped and deleted), cut lines edited, the watchdog, ending |
 | `test_voice_receive.py` | RTP transport decryption (incl. discord.py's own packets), header extensions, the DAVE layer, opus decoding, the voice websocket hook |
 | `test_model_sources.py` | Model lists: the same key for a model across sources, kinds, each API's shape and pages, private models hidden, keys kept out of URLs and errors |
-| `test_model_watch.py` | New-model alerts: silent first read, floods, old models, filters per server, retries, edits when more sources list a model, forum posts and their tags, `/modelos` |
+| `test_model_scores.py` | Model scores: ranking, which models to compare with, a chart whatever is missing |
+| `test_model_watch.py` | New-model alerts: silent first read, floods, old models, filters per server, retries, edits when more sources list a model, forum posts, their tags and pins, scores after the alert, `/modelos` |
 | `test_wrapped.py` | Wrapped numbers, weekly/monthly schedule, automatic posts once per period, the tool |
 
 `tests/conftest.py` puts the repo root on the import path, runs `async def` tests without a plugin, and provides a `tmpdb` fixture. `tests/helpers.py` has `check(label, condition, detail)`, a labelled assert. `tests/chat_fakes.py` has fake Discord objects and `make_engine`, a real chat engine on temp stores whose turns answer from a script. New tests go in the file for the module they cover, or a new `test_<module>.py`.

@@ -9,6 +9,8 @@ what it saw before and posts the new ones.
   reseller announces none: it hosts old models all the time, so it only adds to
   the "available on" line of a model some other source announced. A model that
   only such sources list is unconfirmed, which servers can opt in to hear about.
+- Artificial Analysis is a catalog that sells nothing: it announces any lab's
+  models and brings their benchmark scores (:class:`Score`).
 - :func:`canonical` gives the same model the same name everywhere
   (``anthropic/claude-opus-5.6:batch`` and ``claude-opus-5-6``). Two labs can
   use one name (OpenAI and AssemblyAI both have a ``tts-1``), so what
@@ -26,7 +28,7 @@ import json
 import math
 import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import aiohttp
@@ -53,6 +55,29 @@ def _clean(text: str) -> str:
     return ' '.join(text.encode('utf-8', 'ignore').decode().split())
 
 
+# Artificial Analysis' index for each area, by its field in the API without the "artificial_analysis_" and "_index".
+AREAS: dict[str, str] = {
+    'finance_and_accounting': 'Finanças e contabilidade', 'strategy_and_ops': 'Estratégia e operações',
+    'legal': 'Jurídico', 'healthcare_and_medical': 'Saúde e medicina',
+    'engineering': 'Engenharia', 'economics': 'Economia',
+}
+
+
+@dataclass(frozen=True)
+class Score:
+    """How one configuration of a model (its reasoning effort) did on Artificial Analysis; None = not measured."""
+
+    id: str
+    name: str  # the model's, without the configuration
+    effort: str  # 'max', 'non-reasoning'… or '' when it has only one
+    url: str
+    intelligence: float | None  # the Intelligence Index
+    cost: float | None  # US$ per task of that index
+    speed: float | None  # output tokens per second
+    areas: dict[str, float]  # see AREAS; only the measured ones
+    version: float | None  # of the Intelligence Index
+
+
 @dataclass(frozen=True)
 class Entry:
     """One model as one source lists it."""
@@ -69,6 +94,8 @@ class Entry:
     released: datetime.date | None = None  # the model's release date, shown in the alert
     listed: datetime.datetime | None = None  # when the source added it; only tells old rows from new ones
     description: str = ''
+    also: tuple[str, ...] = ()  # other IDs it may have elsewhere, for a source that has names of its own
+    scores: tuple[Score, ...] = ()
 
     def __post_init__(self):
         for field in ('model_id', 'lab', 'name', 'url', 'description'):
@@ -83,6 +110,8 @@ class Source:
     labs: frozenset[str] | None = frozenset()  # labs it may announce; None = any
     credential: str = ''  # env var it needs, '' when public
     ready: bool = True  # public, or its credential is set
+    serves: bool = True  # the model can be used there; False = it is only listed
+    every: datetime.timedelta = datetime.timedelta()  # least time between reads, for an API with a small quota
 
     def announces(self, entry: Entry) -> bool:
         return self.labs is None or entry.lab in self.labs
@@ -115,6 +144,9 @@ _LAB_ALIASES = {
     'minimaxai': 'minimax', 'mini-max': 'minimax',
     'bfl': 'black-forest-labs', 'bytedance-seed': 'bytedance', 'particle-ai': 'particle',
     'typesafe-ai': 'typesafe', 'voyage': 'mongodb',
+    # Artificial Analysis' names for them.
+    'kimi': 'moonshot', 'z.ai': 'z-ai', 'thinking-machines': 'thinkingmachines', 'ibm': 'ibm-granite',
+    'liquid-ai': 'liquid', 'reka-ai': 'rekaai',
     # Alibaba's other model families, as Model Studio names their providers.
     'wan': 'qwen', 'happyhorse': 'qwen', 'happywan': 'qwen', 'qwen-domain-model': 'qwen',
 }
@@ -435,6 +467,73 @@ async def _huggingface(session: aiohttp.ClientSession) -> list[Entry]:
     return [e for part in await asyncio.gather(*(org_models(o) for o in _HF_ORGS)) for e in part]
 
 
+_AA_CONFIG_RE = re.compile(r'(?:\s*\([^()]*\))+$')
+
+
+def _number(value: Any) -> float | None:
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    return float(value) if ok else None
+
+
+def _dict(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+async def _artificial_analysis(session: aiohttp.ClientSession) -> list[Entry]:
+    """Language models and their scores, from the free API (the retired ``/api/v2/data/*`` had other fields).
+
+    It has one row per reasoning effort, "Claude Opus 5.6 (High)", which are one model here. It gives
+    no API ID, so the ID comes from the name, and ``also`` has the others the model may go by.
+    """
+    headers = {'x-api-key': MODEL_WATCH_KEYS['artificial_analysis']}
+    families: dict[tuple[str, str], list[tuple[dict, Score]]] = {}
+    for page in range(1, _MAX_PAGES + 1):
+        data = await _get(
+            session, 'https://artificialanalysis.ai/api/v2/language/models/free', headers=headers, params={'page': str(page)},
+        )
+        for m in _rows(data, 'data'):
+            full, slug = _clean(str(m.get('name') or '')), str(m.get('slug') or '')
+            name = _AA_CONFIG_RE.sub('', full)
+            if not name or not slug or not m.get('id'):
+                continue
+            # "(Max, Default Fallback)" → "max"
+            effort = full[len(name):].strip(' ()').partition(',')[0].lower()
+            evals, performance = _dict(m.get('evaluations')), _dict(m.get('performance_v3'))
+            cost = _dict(_dict(m.get('artificial_analysis_intelligence_index_cost')).get('cost_per_task'))
+            areas = {area: _number(evals.get(f'artificial_analysis_{area}_index')) for area in AREAS}
+            lab = _lab_from_org(str(_dict(m.get('model_creator')).get('name') or '').replace(' ', '-'))
+            families.setdefault((lab, name), []).append((m, Score(
+                str(m['id']), name, effort, f'https://artificialanalysis.ai/models/{slug}',
+                _number(evals.get('artificial_analysis_intelligence_index')), _number(cost.get('total_cost')) or None,
+                _number(performance.get('mean_output_tokens_per_second')) or None,
+                {area: value for area, value in areas.items() if value is not None},
+                _number(data.get('intelligence_index_version')),
+            )))
+        pagination = data.get('pagination')
+        if not isinstance(pagination, dict) or not isinstance(pagination.get('has_more'), bool):
+            raise SourceError('formato inesperado')
+        if not pagination['has_more']:
+            break
+    else:
+        raise SourceError('páginas demais')
+
+    entries = []
+    for (lab, name), rows in families.items():
+        first = min((m for m, _ in rows), key=lambda m: len(str(m['slug'])))
+        pricing = _dict(first.get('pricing'))
+        price_in, price_out = (_number(pricing.get(f'price_1m_{side}_tokens')) for side in ('input', 'output'))
+        model_id = name.replace(' ', '-')
+        entries.append(Entry(
+            f'{lab}/{model_id}', lab, name, _kind_from_outputs(['text'], model_id), guessed=True,
+            url=f'https://artificialanalysis.ai/models/{first["slug"]}',
+            price_in=price_in if price_in or price_out else None, price_out=price_out if price_in or price_out else None,
+            released=_date(_from_iso(first.get('release_date'))),
+            also=(str(first['slug']), f'{model_id}-it', f'{model_id}-instruct'),
+            scores=tuple(score for _, score in rows),
+        ))
+    return entries
+
+
 # ---------------------------------------------------------------------------
 # The labs' own APIs (each needs its key)
 # ---------------------------------------------------------------------------
@@ -690,6 +789,12 @@ SOURCES: dict[str, Source] = {s.key: s for s in (
         'MODEL_WATCH_VERTEX_PROJECT', bool(MODEL_WATCH_VERTEX_PROJECT),
     ),
     _keyed('bedrock', 'Amazon Bedrock', _bedrock, {'amazon'}),
+    # After every other source that announces: its names are its own, so it adopts theirs. Its free
+    # tier is 100 requests a day, and each read takes one per page (2 in 2026-12).
+    replace(
+        _keyed('artificial_analysis', 'Artificial Analysis', _artificial_analysis, set()),
+        labs=None, serves=False, every=datetime.timedelta(hours=1),
+    ),
     Source('requesty', 'Requesty', _reseller('https://router.requesty.ai/v1/models')),
     Source('kilo', 'Kilo', _reseller('https://api.kilo.ai/api/gateway/models')),
     Source('poe', 'Poe', _reseller('https://api.poe.com/v1/models')),

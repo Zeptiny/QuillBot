@@ -129,7 +129,10 @@ async def test_refused_keys_are_reported_without_the_key(keys):
 
 
 async def test_keys_never_go_in_the_url_or_through_a_redirect(keys):
-    shapes = {'gemini': {'models': []}, 'qwen': {'output': {'total': 0, 'models': []}}, 'bedrock': {'modelSummaries': []}}
+    shapes = {
+        'gemini': {'models': []}, 'qwen': {'output': {'total': 0, 'models': []}}, 'bedrock': {'modelSummaries': []},
+        'artificial_analysis': {'data': [], 'pagination': {'has_more': False}},
+    }
     for source in SOURCES.values():
         if not source.credential or source.key == 'vertex':
             continue
@@ -321,3 +324,48 @@ async def test_resellers_never_announce():
         entries, _ = await fetch(key, lambda *a: {'data': [{'id': 'some-host/gpt-9'}, {'object': 'no id'}]})
         check(key, len(entries) == 1 and not SOURCES[key].announces(entries[0]), entries)
         check('the lab is guessed from the name', entries[0].lab == 'openai' and entries[0].guessed, entries)
+
+
+def aa_row(name, slug, lab='Anthropic', intelligence=62.4, **over):
+    """A row in the shape of the free API's documentation (2026-12)."""
+    return {
+        'id': name, 'name': name, 'slug': slug, 'release_date': '2026-12-21', 'model_creator': {'id': 'x', 'name': lab, 'color': '#000'},
+        'evaluations': {
+            'artificial_analysis_intelligence_index': intelligence, 'artificial_analysis_coding_index': None,
+            'artificial_analysis_legal_index': 36, 'artificial_analysis_economics_index': None,
+        },
+        'artificial_analysis_intelligence_index_cost': {'total_cost': 3495.62, 'cost_per_task': {'total_cost': 5.01}},
+        'pricing': {'price_1m_input_tokens': 4, 'price_1m_output_tokens': 20},
+        'performance_v3': {'mean_output_tokens_per_second': 62, 'mean_time_to_first_token_seconds': 3.45}, **over,
+    }
+
+
+async def test_artificial_analysis(keys):
+    rows = [
+        aa_row('Claude Opus 5.6 (Max, Default Fallback)', 'claude-opus-5-6'),
+        aa_row('Claude Opus 5.6 (Medium)', 'claude-opus-5-6-medium', intelligence=58.9),
+        aa_row('Kimi K3.2 Flash', 'kimi-k3-2-flash', 'Kimi', None, pricing={}, performance_v3=None,
+               artificial_analysis_intelligence_index_cost=None),
+        aa_row('Nemotron 3.5 Bolt E4B (Q4_K_M) (64K Context)', 'nemotron', 'NVIDIA', model_creator=None),
+    ]
+
+    def answer(url, params, headers):
+        page = int(params['page'])
+        return {
+            'tier': 'free', 'intelligence_index_version': 5.1, 'data': rows[:2] if page == 1 else rows[2:],
+            'pagination': {'page': page, 'page_size': 2, 'total_pages': 2, 'has_more': page == 1},
+        }
+
+    (opus, kimi, nemotron), session = await fetch('artificial_analysis', answer)
+    check('the supported endpoint, every page', [c[0].rpartition('/api/')[2] for c in session.calls] == ['v2/language/models/free'] * 2)
+    check('one model, like everywhere else', canonical(opus.model_id) == 'claudeopus56' and opus.lab == 'anthropic', opus)
+    check('details', (opus.name, opus.price_in, opus.price_out, opus.released) == ('Claude Opus 5.6', 4, 20, datetime.date(2026, 12, 21)), opus)
+    best = opus.scores[0]
+    check('scores', (best.effort, best.intelligence, best.cost, best.speed, best.areas, best.version)
+          == ('max', 62.4, 5.01, 62, {'legal': 36}, 5.1), best)
+    check('each effort', [s.effort for s in opus.scores] == ['max', 'medium'])
+    check('not measured yet', (kimi.lab, kimi.price_in, kimi.scores[0].intelligence, kimi.scores[0].cost) == ('moonshot', None, None, None), kimi)
+    check('no lab, two notes', (nemotron.lab, nemotron.name) == ('', 'Nemotron 3.5 Bolt E4B'), nemotron)
+    check('announces any lab', SOURCES['artificial_analysis'].announces(kimi))
+    with pytest.raises(SourceError):
+        await fetch('artificial_analysis', lambda *_: {'data': rows})

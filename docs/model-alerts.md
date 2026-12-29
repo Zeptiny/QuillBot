@@ -4,7 +4,9 @@ The bot watches the model lists of AI providers and posts in a channel or forum 
 
 It reads the providers' **APIs**, not their news pages or changelogs: a model is new when an API starts listing it. No LLM call is involved.
 
-Code: `core/model_sources.py` (one adapter per API) and `cogs/model_watch.py` (comparing, storing, posting).
+With a free [Artificial Analysis](https://artificialanalysis.ai/) key, it also posts [each model's benchmark scores](#artificial-analysis-scores), with a chart, when they come out.
+
+Code: `core/model_sources.py` (one adapter per API), `core/model_scores.py` (the chart) and `cogs/model_watch.py` (comparing, storing, posting).
 
 ## Turning it on
 
@@ -41,6 +43,32 @@ Replaying the 28 days up to 2026-12-24 through the sources that need no key gave
 - The same model in several sources is **one** alert. When another source lists it later, the bot edits the message (for 7 days) instead of posting again.
 - Nobody is pinged.
 
+## Artificial Analysis scores
+
+Artificial Analysis benchmarks models independently, usually some hours or days after a launch. To turn this on, create a free key in its [Data API](https://artificialanalysis.ai/data-api), set `MODEL_WATCH_ARTIFICIAL_ANALYSIS_KEY` and restart the bot.
+
+When a model the bot announced in the last 30 days gets its Intelligence Index, the bot posts its scores: in the alert's own forum post, or as a reply to the alert in a normal channel.
+
+> **📊 Artificial Analysis: Claude Opus 5.6**
+> **Claude Opus 5.6**
+> Intelligence Index **65**, 1º de 43 modelos · US$ 11,54 por tarefa · 123 tokens/s
+> Por esforço de raciocínio: max 65 · xhigh 62 · high 61
+
+- **The chart** has the index, the cost per task and the speed of the new model, in color, next to the best model of each major lab (and of its own lab), in gray. Below them, the index of each area: finance, strategy, legal, health, engineering and economics. What wasn't measured is left out.
+- A model tested at several reasoning efforts counts once, by its best one.
+- Models of the same alert whose scores come together share a message. When more efforts or numbers of a model come out, the bot edits it (for 7 days).
+- Only servers that got the alert get the scores, so `model_alerts` filters them too.
+- After turning it on, alerts of the last 30 days that already have scores get them at once.
+- Only language models: its image, video and speech rankings are separate lists, which the bot doesn't read.
+
+**As a source:** it can also announce a model of any lab, if it lists one before the APIs do. The alert then says `Listado em: Artificial Analysis`, and is edited when an API or a catalog has the model. It uses names of its own, which the bot matches to the ones it knows; one written too differently could come out as a second alert.
+
+**Permissions:** Attach Files, and in a forum also Send Messages in Threads. `/modelos` says if one is missing.
+
+**Limits:** the free key allows 100 requests a day and a read takes one per page of the list (2 today), so it is read once an hour instead of every `MODEL_WATCH_INTERVAL_MINUTES`.
+
+**Font:** the chart uses DejaVu, which the Docker image has. Without Docker, install it (`apt install fonts-dejavu-core`) or the chart comes out without accents.
+
 ## In a forum
 
 If the channel is a forum, each alert opens a post of its own, so people can discuss a launch in one place. Everything else works the same: filters, edits, unconfirmed models.
@@ -55,6 +83,7 @@ If the channel is a forum, each alert opens a post of its own, so people can dis
   | Unconfirmed | `Não confirmado` |
 
 - **Required tags:** if the forum requires a tag on every post, have one for each kind your filter includes (`Texto` and `Tempo real` with `major`). `/modelos` warns when some alert could end up without a tag. Such an alert waits up to 24 hours for one.
+- **Pins:** the bot pins what it posts there (the alert and the scores), so they stay at hand when the conversation grows. It needs the **Pin Messages** permission; until it has it, the messages wait, and `/modelos` warns. Alerts posted before this existed are pinned too, except in posts that are already closed.
 - **Talking to the bot:** it doesn't answer every message in these posts, as it does in the threads it opens for a conversation. Mention it, reply to one of its answers or call it by name, and it answers knowing the whole alert, price included.
 - **Closed posts:** Discord doesn't let messages in an archived post be edited, so closing one within 7 days stops its updates.
 
@@ -95,6 +124,7 @@ Sources without a key work out of the box. The others start working when you set
 | Moonshot API | `moonshot` | `MODEL_WATCH_MOONSHOT_KEY` | Moonshot AI |
 | Vertex AI (Model Garden) | `vertex` | `MODEL_WATCH_VERTEX_PROJECT` + Google credentials | Google |
 | Amazon Bedrock | `bedrock` | `MODEL_WATCH_BEDROCK_KEY` | Amazon |
+| Artificial Analysis | `artificial_analysis` | `MODEL_WATCH_ARTIFICIAL_ANALYSIS_KEY` | any lab (language models) |
 | Requesty, Kilo, Poe, Novita, Venice, Chutes, NVIDIA NIM, DeepInfra | `requesty`, `kilo`, `poe`, `novita`, `venice`, `chutes`, `nvidia`, `deepinfra` | none | nothing (only unconfirmed models) |
 
 **Can announce** is whose models a source may start an alert about. Clouds and resellers add old models from other labs all the time, which would look like launches. Those only show up in the "Disponível em" and "Também em" lines of a model that its own lab's API or a catalog announced, or as an [unconfirmed model](#unconfirmed-models) in servers that ask for them.
